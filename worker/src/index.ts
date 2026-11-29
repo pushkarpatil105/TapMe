@@ -415,6 +415,20 @@ export default {
 				);
 			}
 
+			if (
+				card.status === "archived" &&
+				auth.admin.role !== "main_admin"
+			) {
+				return withCors(
+					errorResponse(
+						"Staff members are not permitted to view archived cards.",
+						403,
+					),
+					request,
+					env,
+				);
+			}
+
 			return withCors(
 				successResponse({
 					card_number: card.card_number,
