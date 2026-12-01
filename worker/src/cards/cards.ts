@@ -1,5 +1,6 @@
 import type {
   AppEnv,
+  BusinessCategory,
   Card,
   CardLink,
   CreateCardInput,
@@ -13,6 +14,12 @@ export const ALLOWED_PLATFORMS = new Set<LinkPlatform>([
   "google_reviews",
   "instagram",
   "whatsapp",
+  "github",
+  "linkedin",
+  "facebook",
+  "youtube",
+  "email",
+  "website",
   "other",
 ]);
 
@@ -23,12 +30,140 @@ export const ALLOWED_QR_TYPES = new Set<QrType>([
   "all_in_one",
 ]);
 
+export const ALLOWED_BUSINESS_CATEGORIES = new Set<BusinessCategory>([
+  "hotel",
+  "restaurant",
+  "cafe",
+  "salon",
+  "other",
+]);
+
 export const DEFAULT_LABELS: Record<LinkPlatform, string> = {
   google_reviews: "Google Reviews",
   instagram: "Instagram",
   whatsapp: "WhatsApp",
+  github: "GitHub",
+  linkedin: "LinkedIn",
+  facebook: "Facebook",
+  youtube: "YouTube",
+  email: "Email",
+  website: "Website",
   other: "Website",
 };
+
+export const CONSERVATIVE_EMAIL_REGEX =
+  /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+
+export function normalizeAndValidateEmailDestination(
+  raw: string,
+): { valid: true; destinationUrl: string } | { valid: false; error: string } {
+  if (typeof raw !== "string") {
+    return { valid: false, error: "Email destination must be a string." };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { valid: false, error: "Email destination cannot be empty." };
+  }
+
+  // Reject CR and LF (raw and percent-encoded case-insensitively)
+  if (/[\r\n]|%0d|%0a/i.test(trimmed)) {
+    return {
+      valid: false,
+      error: "Email destination contains invalid newline characters.",
+    };
+  }
+
+  // Reject query strings, fragments, or parameters
+  if (/[?#&]/.test(trimmed)) {
+    return {
+      valid: false,
+      error: "Email destination cannot contain query parameters or fragments.",
+    };
+  }
+
+  let email = trimmed;
+  if (email.toLowerCase().startsWith("mailto:")) {
+    email = email.slice(7).trim();
+  }
+
+  if (email.length > 254) {
+    return {
+      valid: false,
+      error: "Email address exceeds maximum length of 254 characters.",
+    };
+  }
+
+  const parts = email.split("@");
+  if (parts.length !== 2) {
+    return {
+      valid: false,
+      error: "Email address must contain exactly one '@' symbol.",
+    };
+  }
+
+  const [localPart, rawDomain] = parts;
+  if (!localPart || localPart.length > 64) {
+    return {
+      valid: false,
+      error: "Email local part must be between 1 and 64 characters.",
+    };
+  }
+  if (
+    localPart.startsWith(".") ||
+    localPart.endsWith(".") ||
+    localPart.includes("..")
+  ) {
+    return {
+      valid: false,
+      error: "Email local part contains invalid period placement.",
+    };
+  }
+
+  const domain = rawDomain.toLowerCase();
+  if (!domain || domain.length > 253) {
+    return {
+      valid: false,
+      error: "Email domain must be between 1 and 253 characters.",
+    };
+  }
+  if (domain.includes("..")) {
+    return {
+      valid: false,
+      error: "Email domain contains consecutive periods.",
+    };
+  }
+
+  const domainLabels = domain.split(".");
+  if (domainLabels.length < 2) {
+    return {
+      valid: false,
+      error: "Email domain must include a top-level domain.",
+    };
+  }
+  for (const label of domainLabels) {
+    if (!label || label.startsWith("-") || label.endsWith("-")) {
+      return {
+        valid: false,
+        error: "Domain labels cannot begin or end with hyphens.",
+      };
+    }
+  }
+
+  const tld = domainLabels[domainLabels.length - 1];
+  if (!/^[a-zA-Z]{2,}$/.test(tld)) {
+    return {
+      valid: false,
+      error: "Email top-level domain must be at least 2 alphabetic characters.",
+    };
+  }
+
+  const fullAddress = `${localPart}@${domain}`;
+  if (!CONSERVATIVE_EMAIL_REGEX.test(fullAddress)) {
+    return { valid: false, error: "Invalid email address format." };
+  }
+
+  return { valid: true, destinationUrl: `mailto:${localPart}@${domain}` };
+}
 
 export function formatCardNumber(cardNumber: number): string {
   return String(cardNumber).padStart(3, "0");
@@ -42,10 +177,20 @@ export function generatePublicToken(): string {
     .replace(/=/g, "");
 }
 
-export function isValidDestinationUrl(urlStr: string): boolean {
+export function isValidDestinationUrl(
+  urlStr: string,
+  platform?: LinkPlatform,
+): boolean {
   if (typeof urlStr !== "string") return false;
   const trimmed = urlStr.trim();
   if (!trimmed || trimmed.length > 2048) return false;
+
+  // Reject CRLF
+  if (/[\r\n]|%0d|%0a/i.test(trimmed)) return false;
+
+  if (platform === "email") {
+    return normalizeAndValidateEmailDestination(trimmed).valid;
+  }
 
   try {
     const parsed = new URL(trimmed);
@@ -138,20 +283,40 @@ export function validateLinksInput(
     ) {
       return {
         valid: false,
-        error: `Link at index ${i} has invalid platform '${String(platform)}'. Allowed: google_reviews, instagram, whatsapp, other.`,
+        error: `Link at index ${i} has invalid platform '${String(platform)}'. Allowed: ${Array.from(ALLOWED_PLATFORMS).join(", ")}.`,
       };
     }
 
     const typedPlatform = platform as LinkPlatform;
 
-    if (typeof destination_url !== "string" || !isValidDestinationUrl(destination_url)) {
-      return {
-        valid: false,
-        error: `Link at index ${i} must have a valid http/https destination_url (max 2048 chars).`,
-      };
+    let cleanUrl: string;
+    if (typedPlatform === "email") {
+      if (typeof destination_url !== "string") {
+        return {
+          valid: false,
+          error: `Link at index ${i} must have a valid email destination_url.`,
+        };
+      }
+      const emailRes = normalizeAndValidateEmailDestination(destination_url);
+      if (!emailRes.valid) {
+        return {
+          valid: false,
+          error: `Link at index ${i} has invalid email destination: ${emailRes.error}`,
+        };
+      }
+      cleanUrl = emailRes.destinationUrl;
+    } else {
+      if (
+        typeof destination_url !== "string" ||
+        !isValidDestinationUrl(destination_url, typedPlatform)
+      ) {
+        return {
+          valid: false,
+          error: `Link at index ${i} must have a valid http/https destination_url (max 2048 chars).`,
+        };
+      }
+      cleanUrl = destination_url.trim();
     }
-
-    const cleanUrl = destination_url.trim();
     const normalizedUrl = cleanUrl.toLowerCase();
 
     if (seenUrls.has(normalizedUrl)) {
@@ -288,6 +453,8 @@ interface RawCardRow {
   created_by: string;
   updated_by: string | null;
   total_scans: number;
+  business_category: BusinessCategory | null;
+  ai_review_enabled: number;
 }
 
 interface RawLinkRow {
@@ -317,6 +484,8 @@ function mapCardRow(row: RawCardRow): Card {
     created_by: row.created_by,
     updated_by: row.updated_by,
     total_scans: Number(row.total_scans || 0),
+    business_category: row.business_category || null,
+    ai_review_enabled: Boolean(row.ai_review_enabled),
   };
 }
 
@@ -362,7 +531,7 @@ export async function createCard(
     };
   }
 
-  const { business_name, location, qr_type, links } = input;
+  const { business_name, location, qr_type, links, business_category, ai_review_enabled } = input;
 
   if (
     typeof business_name !== "string" ||
@@ -385,6 +554,62 @@ export async function createCard(
       error: "qr_type is required. Allowed values: google_review, instagram, whatsapp, all_in_one.",
       status: 400,
     };
+  }
+
+  let finalAiReviewEnabled = false;
+  let finalBusinessCategory: BusinessCategory | null = null;
+
+  if (ai_review_enabled !== undefined && ai_review_enabled !== null) {
+    if (typeof ai_review_enabled !== "boolean") {
+      return {
+        success: false,
+        error: "ai_review_enabled must be a boolean.",
+        status: 400,
+      };
+    }
+    finalAiReviewEnabled = ai_review_enabled;
+  }
+
+  if (business_category !== undefined && business_category !== null) {
+    if (business_category === "") {
+      finalBusinessCategory = null;
+    } else if (
+      typeof business_category === "string" &&
+      ALLOWED_BUSINESS_CATEGORIES.has(business_category as BusinessCategory)
+    ) {
+      finalBusinessCategory = business_category as BusinessCategory;
+    } else {
+      return {
+        success: false,
+        error: "business_category must be one of: hotel, restaurant, cafe, salon, other.",
+        status: 400,
+      };
+    }
+  }
+
+  if (qr_type !== "google_review") {
+    if (finalAiReviewEnabled) {
+      return {
+        success: false,
+        error: "AI Review can only be enabled for google_review cards.",
+        status: 400,
+      };
+    }
+    if (finalBusinessCategory !== null) {
+      return {
+        success: false,
+        error: "business_category can only be set for google_review cards.",
+        status: 400,
+      };
+    }
+  } else {
+    if (finalAiReviewEnabled && !finalBusinessCategory) {
+      return {
+        success: false,
+        error: "business_category is required when AI Review is enabled.",
+        status: 400,
+      };
+    }
   }
 
   let cleanLocation: string | null = null;
@@ -420,8 +645,8 @@ export async function createCard(
   // 1. Insert card
   batchStatements.push(
     env.DB.prepare(
-      `INSERT INTO cards (public_token, business_name, location, status, qr_type, configured_at, created_by, updated_by)
-       VALUES (?, ?, ?, 'active', ?, CASE WHEN ? > 0 THEN CURRENT_TIMESTAMP ELSE NULL END, ?, ?)`
+      `INSERT INTO cards (public_token, business_name, location, status, qr_type, configured_at, created_by, updated_by, ai_review_enabled, business_category)
+       VALUES (?, ?, ?, 'active', ?, CASE WHEN ? > 0 THEN CURRENT_TIMESTAMP ELSE NULL END, ?, ?, ?, ?)`
     ).bind(
       publicToken,
       business_name.trim(),
@@ -429,7 +654,9 @@ export async function createCard(
       qr_type,
       validatedLinks.length,
       adminId,
-      adminId
+      adminId,
+      finalAiReviewEnabled ? 1 : 0,
+      finalBusinessCategory
     )
   );
 
@@ -461,6 +688,8 @@ export async function createCard(
     is_configured: validatedLinks.length > 0,
     links_count: validatedLinks.length,
     links: validatedLinks.map(sanitizeLinkForAudit),
+    ai_review_enabled: finalAiReviewEnabled,
+    business_category: finalBusinessCategory,
   });
 
   batchStatements.push(
@@ -539,6 +768,8 @@ export async function listCards(
        cards.updated_at,
        cards.created_by,
        cards.updated_by,
+       cards.business_category,
+       cards.ai_review_enabled,
        COUNT(scan_events.id) AS total_scans
      FROM cards
      LEFT JOIN scan_events ON scan_events.card_number = cards.card_number
@@ -563,6 +794,8 @@ export async function listCards(
        cards.updated_at,
        cards.created_by,
        cards.updated_by,
+       cards.business_category,
+       cards.ai_review_enabled,
        COUNT(scan_events.id) AS total_scans
      FROM cards
      LEFT JOIN scan_events ON scan_events.card_number = cards.card_number
@@ -624,6 +857,8 @@ export async function getCardByIdOrToken(
          cards.updated_at,
          cards.created_by,
          cards.updated_by,
+         cards.business_category,
+         cards.ai_review_enabled,
          COUNT(scan_events.id) AS total_scans
        FROM cards
        LEFT JOIN scan_events ON scan_events.card_number = cards.card_number
@@ -648,6 +883,8 @@ export async function getCardByIdOrToken(
          cards.updated_at,
          cards.created_by,
          cards.updated_by,
+         cards.business_category,
+         cards.ai_review_enabled,
          COUNT(scan_events.id) AS total_scans
        FROM cards
        LEFT JOIN scan_events ON scan_events.card_number = cards.card_number
@@ -747,16 +984,18 @@ export async function updateCard(
     };
   }
 
-  const { business_name, location, links } = input;
+  const { business_name, location, links, business_category, ai_review_enabled } = input;
 
   if (
     business_name === undefined &&
     location === undefined &&
-    links === undefined
+    links === undefined &&
+    business_category === undefined &&
+    ai_review_enabled === undefined
   ) {
     return {
       success: false,
-      error: "At least one editable field (business_name, location, or links) must be provided.",
+      error: "At least one editable field (business_name, location, links, business_category, or ai_review_enabled) must be provided.",
       status: 400,
     };
   }
@@ -787,6 +1026,61 @@ export async function updateCard(
       return {
         success: false,
         error: "location must be a string up to 200 characters or null.",
+        status: 400,
+      };
+    }
+  }
+
+  let finalAiReviewEnabled = existingCard.ai_review_enabled;
+  if (ai_review_enabled !== undefined && ai_review_enabled !== null) {
+    if (typeof ai_review_enabled !== "boolean") {
+      return {
+        success: false,
+        error: "ai_review_enabled must be a boolean.",
+        status: 400,
+      };
+    }
+    finalAiReviewEnabled = ai_review_enabled;
+  }
+
+  let finalBusinessCategory = existingCard.business_category;
+  if (business_category !== undefined) {
+    if (business_category === null || business_category === "") {
+      finalBusinessCategory = null;
+    } else if (
+      typeof business_category === "string" &&
+      ALLOWED_BUSINESS_CATEGORIES.has(business_category as BusinessCategory)
+    ) {
+      finalBusinessCategory = business_category as BusinessCategory;
+    } else {
+      return {
+        success: false,
+        error: "business_category must be one of: hotel, restaurant, cafe, salon, other, or null.",
+        status: 400,
+      };
+    }
+  }
+
+  if (existingCard.qr_type !== "google_review") {
+    if (finalAiReviewEnabled) {
+      return {
+        success: false,
+        error: "AI Review can only be enabled for google_review cards.",
+        status: 400,
+      };
+    }
+    if (finalBusinessCategory !== null) {
+      return {
+        success: false,
+        error: "business_category can only be set for google_review cards.",
+        status: 400,
+      };
+    }
+  } else {
+    if (finalAiReviewEnabled && !finalBusinessCategory) {
+      return {
+        success: false,
+        error: "business_category is required when AI Review is enabled.",
         status: 400,
       };
     }
@@ -831,6 +1125,20 @@ export async function updateCard(
     changes.location = {
       before: existingCard.location,
       after: finalLocation,
+    };
+  }
+
+  if (ai_review_enabled !== undefined && finalAiReviewEnabled !== existingCard.ai_review_enabled) {
+    changes.ai_review_enabled = {
+      before: existingCard.ai_review_enabled,
+      after: finalAiReviewEnabled,
+    };
+  }
+
+  if (business_category !== undefined && finalBusinessCategory !== existingCard.business_category) {
+    changes.business_category = {
+      before: existingCard.business_category,
+      after: finalBusinessCategory,
     };
   }
 
@@ -890,6 +1198,8 @@ export async function updateCard(
         `UPDATE cards
          SET business_name = ?,
              location = ?,
+             ai_review_enabled = ?,
+             business_category = ?,
              configured_at = CURRENT_TIMESTAMP,
              updated_at = CURRENT_TIMESTAMP,
              updated_by = ?,
@@ -901,6 +1211,8 @@ export async function updateCard(
       ).bind(
         finalBusinessName,
         finalLocation,
+        finalAiReviewEnabled ? 1 : 0,
+        finalBusinessCategory,
         adminId,
         existingCard.card_number
       )
@@ -910,11 +1222,19 @@ export async function updateCard(
     batchStatements.push(
       env.DB.prepare(
         `UPDATE cards
-         SET business_name = ?, location = ?, configured_at = CASE WHEN configured_at IS NULL AND ? > 0 THEN CURRENT_TIMESTAMP ELSE configured_at END, updated_at = CURRENT_TIMESTAMP, updated_by = ?
+         SET business_name = ?,
+             location = ?,
+             ai_review_enabled = ?,
+             business_category = ?,
+             configured_at = CASE WHEN configured_at IS NULL AND ? > 0 THEN CURRENT_TIMESTAMP ELSE configured_at END,
+             updated_at = CURRENT_TIMESTAMP,
+             updated_by = ?
          WHERE card_number = ?`
       ).bind(
         finalBusinessName,
         finalLocation,
+        finalAiReviewEnabled ? 1 : 0,
+        finalBusinessCategory,
         validatedLinks ? validatedLinks.length : 0,
         adminId,
         existingCard.card_number

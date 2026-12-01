@@ -5,6 +5,9 @@ import {
   QR_TYPE_CONFIG,
   QR_TYPE_OPTIONS,
   PLATFORM_OPTIONS,
+  BUSINESS_CATEGORIES,
+  BUSINESS_CATEGORY_OPTIONS,
+  normalizeAndValidateEmailDestination,
   isValidDestinationUrl,
   validateLinksForCard,
   validateCreateCardForm,
@@ -719,6 +722,522 @@ describe('TapMe Phase 2B.1 — Card Workflow & Preprinted QR Frontend Test Suite
         const sortedDesc = sortCards(filtered, 'name_desc')
         assert.strictEqual(sortedDesc[0].business_name, 'Metro Dental Clinic')
       })
+    })
+  })
+
+  describe('8. Platform Expansion (Migration 0004) & AI Review Configuration', () => {
+    it('defines all 10 supported platforms in PLATFORM_OPTIONS and all_in_one config', () => {
+      const expectedPlatforms = [
+        'google_reviews',
+        'instagram',
+        'whatsapp',
+        'github',
+        'linkedin',
+        'facebook',
+        'youtube',
+        'email',
+        'website',
+        'other',
+      ]
+      assert.strictEqual(PLATFORM_OPTIONS.length, 10)
+      for (const p of expectedPlatforms) {
+        assert.ok(
+          PLATFORM_OPTIONS.some((opt) => opt.value === p),
+          `Missing platform in PLATFORM_OPTIONS: ${p}`
+        )
+        assert.ok(
+          QR_TYPE_CONFIG.all_in_one.allowedPlatforms.includes(p),
+          `Missing platform in all_in_one allowedPlatforms: ${p}`
+        )
+      }
+    })
+
+    it('allows all 10 platforms on all_in_one cards', () => {
+      const links = [
+        { platform: 'google_reviews', destination_url: 'https://g.page/r/test', label: 'Google', is_enabled: true },
+        { platform: 'instagram', destination_url: 'https://instagram.com/test', label: 'Instagram', is_enabled: true },
+        { platform: 'whatsapp', destination_url: 'https://wa.me/1234567890', label: 'WhatsApp', is_enabled: true },
+        { platform: 'github', destination_url: 'https://github.com/test', label: 'GitHub', is_enabled: true },
+        { platform: 'linkedin', destination_url: 'https://linkedin.com/in/test', label: 'LinkedIn', is_enabled: true },
+        { platform: 'facebook', destination_url: 'https://facebook.com/test', label: 'Facebook', is_enabled: true },
+        { platform: 'youtube', destination_url: 'https://youtube.com/@test', label: 'YouTube', is_enabled: true },
+        { platform: 'email', destination_url: 'hello@example.com', label: 'Email', is_enabled: true },
+        { platform: 'website', destination_url: 'https://example.com', label: 'Website', is_enabled: true },
+        { platform: 'other', destination_url: 'https://custom.site.com', label: 'Custom Link', is_enabled: true },
+      ]
+
+      const err = validateLinksForCard(links, 'all_in_one')
+      assert.strictEqual(err, null)
+    })
+
+    it('enforces single link per platform for all non-other platforms on all_in_one cards', () => {
+      const singlePlatforms = ['github', 'linkedin', 'facebook', 'youtube', 'email', 'website']
+
+      for (const platform of singlePlatforms) {
+        const dest1 = platform === 'email' ? 'contact1@example.com' : `https://${platform}.com/one`
+        const dest2 = platform === 'email' ? 'contact2@example.com' : `https://${platform}.com/two`
+
+        const duplicateLinks = [
+          { platform, destination_url: dest1, label: 'First', is_enabled: true },
+          { platform, destination_url: dest2, label: 'Second', is_enabled: true },
+        ]
+
+        const err = validateLinksForCard(duplicateLinks, 'all_in_one')
+        assert.ok(err, `Expected error for duplicate ${platform}`)
+        assert.match(err, new RegExp(`Only one "${platform.replace('_', ' ')}" link is permitted`, 'i'))
+      }
+    })
+
+    it('permits multiple links for the "other" platform', () => {
+      const multiOtherLinks = [
+        { platform: 'other', destination_url: 'https://blog.example.com', label: 'Blog', is_enabled: true },
+        { platform: 'other', destination_url: 'https://shop.example.com', label: 'Shop', is_enabled: true },
+        { platform: 'other', destination_url: 'https://support.example.com', label: 'Support', is_enabled: true },
+      ]
+
+      const err = validateLinksForCard(multiOtherLinks, 'all_in_one')
+      assert.strictEqual(err, null)
+    })
+
+    it('validates and normalizes email destinations securely', () => {
+      // Normalization and case sensitivity: local-part case preserved, domain lowercased
+      const res1 = normalizeAndValidateEmailDestination('Contact.Support@Example.COM')
+      assert.strictEqual(res1.valid, true)
+      assert.strictEqual(res1.destinationUrl, 'mailto:Contact.Support@example.com')
+
+      // Already prefixed with mailto:
+      const res2 = normalizeAndValidateEmailDestination('mailto:User.Name@Domain.ORG')
+      assert.strictEqual(res2.valid, true)
+      assert.strictEqual(res2.destinationUrl, 'mailto:User.Name@domain.org')
+
+      // Strict rejection of CRLF injection
+      assert.strictEqual(normalizeAndValidateEmailDestination('user@example.com\r\nBcc: evil@attacker.com').valid, false)
+      assert.strictEqual(normalizeAndValidateEmailDestination('user@example.com%0d%0aBcc: evil@attacker.com').valid, false)
+
+      // Strict rejection of query parameters and fragments
+      assert.strictEqual(normalizeAndValidateEmailDestination('user@example.com?subject=hack').valid, false)
+      assert.strictEqual(normalizeAndValidateEmailDestination('user@example.com#fragment').valid, false)
+
+      // Strict rejection of invalid syntax
+      assert.strictEqual(normalizeAndValidateEmailDestination('plainaddress').valid, false)
+      assert.strictEqual(normalizeAndValidateEmailDestination('@no-local.com').valid, false)
+      assert.strictEqual(normalizeAndValidateEmailDestination('no-domain@').valid, false)
+      assert.strictEqual(normalizeAndValidateEmailDestination('space in@domain.com').valid, false)
+      assert.strictEqual(normalizeAndValidateEmailDestination('user@domain..com').valid, false)
+    })
+
+    it('formats create and edit payloads with normalized mailto URLs', () => {
+      const payload = formatCreateCardPayload({
+        businessName: 'Email Business',
+        location: null,
+        qrType: 'all_in_one',
+        links: [
+          { platform: 'email', destination_url: 'Inquiry@Company.COM', label: 'Email Us', is_enabled: true },
+        ],
+      })
+
+      assert.strictEqual(payload.links[0].destination_url, 'mailto:Inquiry@company.com')
+    })
+
+    it('enforces email length boundaries and hyphen rules (64/65 local, 254/255 total, hyphens)', () => {
+      // 1. Local part 64 chars (Accept)
+      const local64 = 'a'.repeat(64) + '@example.com'
+      const res64 = normalizeAndValidateEmailDestination(local64)
+      assert.strictEqual(res64.valid, true)
+      assert.strictEqual(res64.destinationUrl, `mailto:${local64}`)
+
+      // 2. Local part 65 chars (Reject)
+      const local65 = 'a'.repeat(65) + '@example.com'
+      const res65 = normalizeAndValidateEmailDestination(local65)
+      assert.strictEqual(res65.valid, false)
+      assert.match(res65.error, /local part must be between 1 and 64 characters/i)
+
+      // 3. Complete email 254 chars (Accept)
+      const local = 'a'.repeat(64)
+      const domain189 = 'b'.repeat(60) + '.' + 'c'.repeat(60) + '.' + 'd'.repeat(60) + '.domain'
+      const email254 = `${local}@${domain189}`
+      assert.strictEqual(email254.length, 254)
+      const res254 = normalizeAndValidateEmailDestination(email254)
+      assert.strictEqual(res254.valid, true)
+      assert.strictEqual(res254.destinationUrl, `mailto:${email254}`)
+
+      // 3b. mailto: prefixed 254 chars (Accept)
+      const resMailto254 = normalizeAndValidateEmailDestination(`mailto:${email254}`)
+      assert.strictEqual(resMailto254.valid, true)
+
+      // 4. Complete email 255 chars (Reject)
+      const domain190 = 'b'.repeat(61) + '.' + 'c'.repeat(60) + '.' + 'd'.repeat(60) + '.domain'
+      const email255 = `${local}@${domain190}`
+      assert.strictEqual(email255.length, 255)
+      const res255 = normalizeAndValidateEmailDestination(email255)
+      assert.strictEqual(res255.valid, false)
+      assert.match(res255.error, /exceeds maximum length of 254 characters/i)
+
+      // 5. Domain label starts with hyphen (Reject)
+      const hyphenStart = ['user@-example.com', 'user@sub.-example.com', 'mailto:user@-example.com']
+      for (const dest of hyphenStart) {
+        const res = normalizeAndValidateEmailDestination(dest)
+        assert.strictEqual(res.valid, false)
+        assert.match(res.error, /Domain labels cannot begin or end with hyphens/i)
+      }
+
+      // 6. Domain label ends with hyphen (Reject)
+      const hyphenEnd = ['user@example-.com', 'user@sub-.example.com', 'mailto:user@example-.com']
+      for (const dest of hyphenEnd) {
+        const res = normalizeAndValidateEmailDestination(dest)
+        assert.strictEqual(res.valid, false)
+        assert.match(res.error, /Domain labels cannot begin or end with hyphens/i)
+      }
+    })
+
+    it('validates and formats Google Review AI Assistant configuration', () => {
+      assert.deepStrictEqual(BUSINESS_CATEGORIES, ['hotel', 'restaurant', 'cafe', 'salon', 'other'])
+      assert.strictEqual(BUSINESS_CATEGORY_OPTIONS.length, 5)
+
+      // Valid: google_review with AI review enabled and valid business category
+      const validCreate = validateCreateCardForm({
+        businessName: 'Fine Dine Restaurant',
+        qrType: 'google_review',
+        links: [],
+        aiReviewEnabled: true,
+        businessCategory: 'restaurant',
+      })
+      assert.strictEqual(validCreate, null)
+
+      const validPayload = formatCreateCardPayload({
+        businessName: 'Fine Dine Restaurant',
+        qrType: 'google_review',
+        links: [],
+        aiReviewEnabled: true,
+        businessCategory: 'restaurant',
+      })
+      assert.strictEqual(validPayload.ai_review_enabled, true)
+      assert.strictEqual(validPayload.business_category, 'restaurant')
+
+      // Invalid: google_review with AI review enabled but missing business category
+      const missingCategoryErr = validateCreateCardForm({
+        businessName: 'Fine Dine Restaurant',
+        qrType: 'google_review',
+        links: [],
+        aiReviewEnabled: true,
+        businessCategory: '',
+      })
+      assert.match(missingCategoryErr, /business category is required/i)
+
+      // Invalid: non-google_review card with AI review enabled
+      const invalidQrErr = validateCreateCardForm({
+        businessName: 'Multi Store',
+        qrType: 'all_in_one',
+        links: [],
+        aiReviewEnabled: true,
+        businessCategory: 'restaurant',
+      })
+      assert.match(invalidQrErr, /AI Review Assistant is only available for Google Review cards/i)
+
+      // Invalid: non-google_review card with business category
+      const invalidCategoryOnMulti = validateCreateCardForm({
+        businessName: 'Multi Store',
+        qrType: 'all_in_one',
+        links: [],
+        aiReviewEnabled: false,
+        businessCategory: 'restaurant',
+      })
+      assert.match(invalidCategoryOnMulti, /Business category is only applicable for Google Review cards/i)
+
+      // Edit payload preserves or updates AI review config
+      const editPayload = formatEditCardPayload({
+        businessName: 'Fine Dine Restaurant',
+        qrType: 'google_review',
+        links: [],
+        aiReviewEnabled: false,
+        businessCategory: 'cafe',
+      })
+      assert.strictEqual(editPayload.ai_review_enabled, false)
+      assert.strictEqual(editPayload.business_category, 'cafe')
+    })
+  })
+
+  describe('10. Non-Google Card Creation & AI Field Isolation Regression Suite (Phase 1C.2.4)', () => {
+    it('1. omits both AI Review fields in Instagram create payload', () => {
+      const payload = formatCreateCardPayload({
+        businessName: 'Insta Cafe',
+        location: 'Miami, FL',
+        qrType: 'instagram',
+        links: [
+          { platform: 'instagram', destination_url: 'https://instagram.com/instacafe', label: 'Instagram', is_enabled: true },
+        ],
+      })
+
+      assert.strictEqual('ai_review_enabled' in payload, false)
+      assert.strictEqual('business_category' in payload, false)
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(payload, 'ai_review_enabled'), false)
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(payload, 'business_category'), false)
+      assert.strictEqual(JSON.stringify(payload).includes('ai_review_enabled'), false)
+      assert.strictEqual(JSON.stringify(payload).includes('business_category'), false)
+    })
+
+    it('2. omits both AI Review fields in WhatsApp create payload', () => {
+      const payload = formatCreateCardPayload({
+        businessName: 'WhatsApp Orders',
+        location: null,
+        qrType: 'whatsapp',
+        links: [
+          { platform: 'whatsapp', destination_url: 'https://wa.me/15551234567', label: 'Chat', is_enabled: true },
+        ],
+      })
+
+      assert.strictEqual('ai_review_enabled' in payload, false)
+      assert.strictEqual('business_category' in payload, false)
+      assert.strictEqual(payload.qr_type, 'whatsapp')
+    })
+
+    it('3. omits both AI Review fields in All-in-One create payload', () => {
+      const payload = formatCreateCardPayload({
+        businessName: 'Omni Hub',
+        location: 'Downtown',
+        qrType: 'all_in_one',
+        links: [],
+      })
+
+      assert.strictEqual('ai_review_enabled' in payload, false)
+      assert.strictEqual('business_category' in payload, false)
+      assert.strictEqual(payload.qr_type, 'all_in_one')
+    })
+
+    it('4. omits both AI fields for all expanded platforms (GitHub, LinkedIn, Facebook, YouTube, Email, Website, Other)', () => {
+      const platforms = ['github', 'linkedin', 'facebook', 'youtube', 'email', 'website', 'other']
+      const links = platforms.map((p, idx) => ({
+        platform: p,
+        destination_url: p === 'email' ? 'contact@business.com' : `https://${p}.com/brand`,
+        label: p.toUpperCase(),
+        is_enabled: true,
+        display_order: idx,
+      }))
+
+      const payload = formatCreateCardPayload({
+        businessName: 'Multi Platform Brand',
+        location: 'Global',
+        qrType: 'all_in_one',
+        links,
+      })
+
+      assert.strictEqual('ai_review_enabled' in payload, false)
+      assert.strictEqual('business_category' in payload, false)
+      assert.strictEqual(payload.links.length, 7)
+    })
+
+    it('5. produces a valid Google Review payload with AI disabled and null category', () => {
+      const payload = formatCreateCardPayload({
+        businessName: 'Traditional Bookstore',
+        location: 'Boston, MA',
+        qrType: 'google_review',
+        links: [
+          { platform: 'google_reviews', destination_url: 'https://g.page/r/bookstore', label: 'Review Us', is_enabled: true },
+        ],
+        aiReviewEnabled: false,
+        businessCategory: null,
+      })
+
+      assert.strictEqual(payload.ai_review_enabled, false)
+      assert.strictEqual(payload.business_category, null)
+      assert.strictEqual('ai_review_enabled' in payload, true)
+      assert.strictEqual('business_category' in payload, true)
+
+      const validation = validateCreateCardForm({
+        businessName: 'Traditional Bookstore',
+        location: 'Boston, MA',
+        qrType: 'google_review',
+        links: [
+          { platform: 'google_reviews', destination_url: 'https://g.page/r/bookstore', label: 'Review Us', is_enabled: true },
+        ],
+        aiReviewEnabled: false,
+        businessCategory: null,
+      })
+      assert.strictEqual(validation, null)
+    })
+
+    it('6. produces a valid Google Review payload with AI enabled and Restaurant category', () => {
+      const payload = formatCreateCardPayload({
+        businessName: 'Artisan Bistro',
+        location: 'Austin, TX',
+        qrType: 'google_review',
+        links: [
+          { platform: 'google_reviews', destination_url: 'https://g.page/r/bistro', label: 'Review Us', is_enabled: true },
+        ],
+        aiReviewEnabled: true,
+        businessCategory: 'restaurant',
+      })
+
+      assert.strictEqual(payload.ai_review_enabled, true)
+      assert.strictEqual(payload.business_category, 'restaurant')
+
+      const validation = validateCreateCardForm({
+        businessName: 'Artisan Bistro',
+        location: 'Austin, TX',
+        qrType: 'google_review',
+        links: [
+          { platform: 'google_reviews', destination_url: 'https://g.page/r/bistro', label: 'Review Us', is_enabled: true },
+        ],
+        aiReviewEnabled: true,
+        businessCategory: 'restaurant',
+      })
+      assert.strictEqual(validation, null)
+    })
+
+    it('7. produces payload without AI fields when switching: Google Review -> Restaurant -> AI enabled -> Instagram', () => {
+      // Step 1-3: User configured Google Review with AI enabled & Restaurant
+      let currentQrType = 'google_review'
+      let aiReviewState = true
+      let businessCategoryState = 'restaurant'
+      assert.strictEqual(currentQrType, 'google_review')
+
+      // Step 4: User switches to Instagram
+      const newQrType = 'instagram'
+      if (newQrType !== 'google_review') {
+        aiReviewState = false
+        businessCategoryState = null
+      }
+      currentQrType = newQrType
+
+      // Step 5: Format payload and validate
+      const effectiveAiReview = currentQrType === 'google_review' ? aiReviewState : false
+      const effectiveCategory = currentQrType === 'google_review' ? businessCategoryState : null
+
+      const validation = validateCreateCardForm({
+        businessName: 'Switching Test Cafe',
+        location: null,
+        qrType: currentQrType,
+        links: [
+          { platform: 'instagram', destination_url: 'https://instagram.com/switchcafe', label: 'Instagram', is_enabled: true },
+        ],
+        aiReviewEnabled: effectiveAiReview,
+        businessCategory: effectiveCategory,
+      })
+      assert.strictEqual(validation, null)
+
+      const payload = formatCreateCardPayload({
+        businessName: 'Switching Test Cafe',
+        location: null,
+        qrType: currentQrType,
+        links: [
+          { platform: 'instagram', destination_url: 'https://instagram.com/switchcafe', label: 'Instagram', is_enabled: true },
+        ],
+        aiReviewEnabled: effectiveAiReview,
+        businessCategory: effectiveCategory,
+      })
+
+      assert.strictEqual('ai_review_enabled' in payload, false)
+      assert.strictEqual('business_category' in payload, false)
+      assert.strictEqual(payload.qr_type, 'instagram')
+    })
+
+    it('8. produces payload without AI fields when switching: Google Review -> AI enabled -> All-in-One', () => {
+      let currentQrType = 'google_review'
+      let aiReviewState = true
+      let businessCategoryState = 'hotel'
+      assert.strictEqual(currentQrType, 'google_review')
+
+      // Switch to all_in_one
+      const newQrType = 'all_in_one'
+      if (newQrType !== 'google_review') {
+        aiReviewState = false
+        businessCategoryState = null
+      }
+      currentQrType = newQrType
+
+      const effectiveAiReview = currentQrType === 'google_review' ? aiReviewState : false
+      const effectiveCategory = currentQrType === 'google_review' ? businessCategoryState : null
+
+      const validation = validateCreateCardForm({
+        businessName: 'Grand Resort Omni',
+        location: 'Maui, HI',
+        qrType: currentQrType,
+        links: [],
+        aiReviewEnabled: effectiveAiReview,
+        businessCategory: effectiveCategory,
+      })
+      assert.strictEqual(validation, null)
+
+      const payload = formatCreateCardPayload({
+        businessName: 'Grand Resort Omni',
+        location: 'Maui, HI',
+        qrType: currentQrType,
+        links: [],
+        aiReviewEnabled: effectiveAiReview,
+        businessCategory: effectiveCategory,
+      })
+
+      assert.strictEqual('ai_review_enabled' in payload, false)
+      assert.strictEqual('business_category' in payload, false)
+      assert.strictEqual(payload.qr_type, 'all_in_one')
+    })
+
+    it('9. resets to safe defaults when switching back to Google Review', () => {
+      // User was on Instagram, now switches to Google Review
+      const newQrType = 'google_review'
+      let aiReviewState
+      let businessCategoryState
+
+      if (newQrType !== 'google_review') {
+        aiReviewState = false
+        businessCategoryState = null
+      } else {
+        // Safe defaults upon entering google_review: AI Assistant disabled, default category ready
+        aiReviewState = false
+        businessCategoryState = 'restaurant'
+      }
+
+      assert.strictEqual(aiReviewState, false)
+      assert.strictEqual(businessCategoryState, 'restaurant')
+
+      // Since AI is disabled, validation passes even if user hasn't configured assistant
+      const validation = validateCreateCardForm({
+        businessName: 'Back to Google Shop',
+        location: null,
+        qrType: newQrType,
+        links: [],
+        aiReviewEnabled: aiReviewState,
+        businessCategory: null,
+      })
+      assert.strictEqual(validation, null)
+    })
+
+    it('10. preserves existing Google Review settings in edit-card workflow', () => {
+      // 10a. Preserves enabled AI review and category
+      const activeEditPayload = formatEditCardPayload({
+        businessName: 'Elite Cafe Updated',
+        location: 'Chicago, IL',
+        links: [],
+        qrType: 'google_review',
+        aiReviewEnabled: true,
+        businessCategory: 'cafe',
+      })
+      assert.strictEqual(activeEditPayload.ai_review_enabled, true)
+      assert.strictEqual(activeEditPayload.business_category, 'cafe')
+
+      // 10b. Preserves category when toggling AI review off
+      const toggledOffPayload = formatEditCardPayload({
+        businessName: 'Elite Cafe Updated',
+        location: 'Chicago, IL',
+        links: [],
+        qrType: 'google_review',
+        aiReviewEnabled: false,
+        businessCategory: 'cafe',
+      })
+      assert.strictEqual(toggledOffPayload.ai_review_enabled, false)
+      assert.strictEqual(toggledOffPayload.business_category, 'cafe')
+
+      // 10c. Edit non-Google card never includes AI fields
+      const instaEditPayload = formatEditCardPayload({
+        businessName: 'Insta Card Edited',
+        location: null,
+        links: [],
+        qrType: 'instagram',
+        aiReviewEnabled: undefined,
+        businessCategory: undefined,
+      })
+      assert.strictEqual('ai_review_enabled' in instaEditPayload, false)
+      assert.strictEqual('business_category' in instaEditPayload, false)
     })
   })
 })

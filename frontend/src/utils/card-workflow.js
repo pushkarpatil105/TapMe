@@ -10,7 +10,18 @@ export const QR_TYPES = ['google_review', 'instagram', 'whatsapp', 'all_in_one']
 export const QR_TYPE_CONFIG = {
   all_in_one: {
     label: 'All-in-One',
-    allowedPlatforms: ['google_reviews', 'instagram', 'whatsapp', 'other'],
+    allowedPlatforms: [
+      'google_reviews',
+      'instagram',
+      'whatsapp',
+      'github',
+      'linkedin',
+      'facebook',
+      'youtube',
+      'email',
+      'website',
+      'other',
+    ],
     maxLinks: 20,
     defaultPlatform: 'google_reviews',
     description: 'Multi-platform card supporting up to 20 destination links',
@@ -53,6 +64,16 @@ export const CARD_TYPE_FILTER_OPTIONS = [
   { value: 'all_in_one', label: 'Multi-link' },
 ]
 
+export const BUSINESS_CATEGORIES = ['hotel', 'restaurant', 'cafe', 'salon', 'other']
+
+export const BUSINESS_CATEGORY_OPTIONS = [
+  { value: 'hotel', label: 'Hotel & Hospitality' },
+  { value: 'restaurant', label: 'Restaurant & Dining' },
+  { value: 'cafe', label: 'Cafe & Bakery' },
+  { value: 'salon', label: 'Salon & Spa' },
+  { value: 'other', label: 'Other Business' },
+]
+
 export const PLATFORM_OPTIONS = [
   {
     value: 'google_reviews',
@@ -73,22 +94,179 @@ export const PLATFORM_OPTIONS = [
     placeholder: 'https://wa.me/1234567890',
   },
   {
-    value: 'other',
-    label: 'Other / Website',
+    value: 'github',
+    label: 'GitHub',
+    defaultLabel: 'Follow on GitHub',
+    placeholder: 'https://github.com/username',
+  },
+  {
+    value: 'linkedin',
+    label: 'LinkedIn',
+    defaultLabel: 'Connect on LinkedIn',
+    placeholder: 'https://linkedin.com/in/username',
+  },
+  {
+    value: 'facebook',
+    label: 'Facebook',
+    defaultLabel: 'Find Us on Facebook',
+    placeholder: 'https://facebook.com/pagename',
+  },
+  {
+    value: 'youtube',
+    label: 'YouTube',
+    defaultLabel: 'Subscribe on YouTube',
+    placeholder: 'https://youtube.com/@channel',
+  },
+  {
+    value: 'email',
+    label: 'Email',
+    defaultLabel: 'Email Us',
+    placeholder: 'contact@example.com',
+  },
+  {
+    value: 'website',
+    label: 'Website',
     defaultLabel: 'Visit Our Website',
+    placeholder: 'https://example.com',
+  },
+  {
+    value: 'other',
+    label: 'Other',
+    defaultLabel: 'Visit Link',
     placeholder: 'https://example.com',
   },
 ]
 
+export const CONSERVATIVE_EMAIL_REGEX =
+  /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/
+
+export function normalizeAndValidateEmailDestination(raw) {
+  if (typeof raw !== 'string') {
+    return { valid: false, error: 'Email destination must be a string.' }
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return { valid: false, error: 'Email destination cannot be empty.' }
+  }
+
+  // Reject CR and LF (raw and percent-encoded case-insensitively)
+  if (/[\r\n]|%0d|%0a/i.test(trimmed)) {
+    return {
+      valid: false,
+      error: 'Email destination contains invalid newline characters.',
+    }
+  }
+
+  // Reject query strings, fragments, or parameters
+  if (/[?#&]/.test(trimmed)) {
+    return {
+      valid: false,
+      error: 'Email destination cannot contain query parameters or fragments.',
+    }
+  }
+
+  let email = trimmed
+  if (email.toLowerCase().startsWith('mailto:')) {
+    email = email.slice(7).trim()
+  }
+
+  if (email.length > 254) {
+    return {
+      valid: false,
+      error: 'Email address exceeds maximum length of 254 characters.',
+    }
+  }
+
+  const parts = email.split('@')
+  if (parts.length !== 2) {
+    return {
+      valid: false,
+      error: 'Email address must contain exactly one "@" symbol.',
+    }
+  }
+
+  const [localPart, rawDomain] = parts
+  if (!localPart || localPart.length > 64) {
+    return {
+      valid: false,
+      error: 'Email local part must be between 1 and 64 characters.',
+    }
+  }
+  if (
+    localPart.startsWith('.') ||
+    localPart.endsWith('.') ||
+    localPart.includes('..')
+  ) {
+    return {
+      valid: false,
+      error: 'Email local part contains invalid period placement.',
+    }
+  }
+
+  const domain = rawDomain.toLowerCase()
+  if (!domain || domain.length > 253) {
+    return {
+      valid: false,
+      error: 'Email domain must be between 1 and 253 characters.',
+    }
+  }
+  if (domain.includes('..')) {
+    return {
+      valid: false,
+      error: 'Email domain contains consecutive periods.',
+    }
+  }
+
+  const domainLabels = domain.split('.')
+  if (domainLabels.length < 2) {
+    return {
+      valid: false,
+      error: 'Email domain must include a top-level domain.',
+    }
+  }
+  for (const label of domainLabels) {
+    if (!label || label.startsWith('-') || label.endsWith('-')) {
+      return {
+        valid: false,
+        error: 'Domain labels cannot begin or end with hyphens.',
+      }
+    }
+  }
+
+  const tld = domainLabels[domainLabels.length - 1]
+  if (!/^[a-zA-Z]{2,}$/.test(tld)) {
+    return {
+      valid: false,
+      error: 'Email top-level domain must be at least 2 alphabetic characters.',
+    }
+  }
+
+  const fullAddress = `${localPart}@${domain}`
+  if (!CONSERVATIVE_EMAIL_REGEX.test(fullAddress)) {
+    return { valid: false, error: 'Invalid email address format.' }
+  }
+
+  return { valid: true, destinationUrl: `mailto:${localPart}@${domain}` }
+}
+
 /**
  * Validates a single URL string for protocol and syntax.
  */
-export function isValidDestinationUrl(urlStr) {
+export function isValidDestinationUrl(urlStr, platform) {
   if (typeof urlStr !== 'string' || !urlStr.trim()) {
     return false
   }
+  const trimmed = urlStr.trim()
+  if (/[\r\n]|%0d|%0a/i.test(trimmed)) {
+    return false
+  }
+
+  if (platform === 'email') {
+    return normalizeAndValidateEmailDestination(trimmed).valid
+  }
+
   try {
-    const parsed = new URL(urlStr.trim())
+    const parsed = new URL(trimmed)
     return parsed.protocol === 'http:' || parsed.protocol === 'https:'
   } catch {
     return false
@@ -118,20 +296,29 @@ export function validateLinksForCard(links, qrType) {
       return `Link platform '${l.platform}' is not permitted for ${config.label} cards.`
     }
 
-    const url = typeof l.destination_url === 'string' ? l.destination_url.trim() : ''
-    if (!url) {
+    const rawUrl = typeof l.destination_url === 'string' ? l.destination_url.trim() : ''
+    if (!rawUrl) {
       return `Link #${i + 1} (${l.platform}) requires a destination URL.`
     }
 
-    if (!isValidDestinationUrl(url)) {
-      return `Link #${i + 1} URL must start with http:// or https:// and be a valid URL.`
+    let normalizedUrl = rawUrl.toLowerCase()
+
+    if (l.platform === 'email') {
+      const emailRes = normalizeAndValidateEmailDestination(rawUrl)
+      if (!emailRes.valid) {
+        return `Link #${i + 1} (Email) error: ${emailRes.error}`
+      }
+      normalizedUrl = emailRes.destinationUrl.toLowerCase()
+    } else {
+      if (!isValidDestinationUrl(rawUrl, l.platform)) {
+        return `Link #${i + 1} URL must start with http:// or https:// and be a valid URL.`
+      }
     }
 
-    const lowerUrl = url.toLowerCase()
-    if (seenUrls.has(lowerUrl)) {
-      return `Duplicate destination URL found: "${url}". Each link must have a unique URL.`
+    if (seenUrls.has(normalizedUrl)) {
+      return `Duplicate destination URL found: "${rawUrl}". Each link must have a unique URL.`
     }
-    seenUrls.add(lowerUrl)
+    seenUrls.add(normalizedUrl)
 
     if (l.platform !== 'other') {
       if (seenPlatforms.has(l.platform)) {
@@ -147,7 +334,14 @@ export function validateLinksForCard(links, qrType) {
 /**
  * Validates the CreateCard form input before submission.
  */
-export function validateCreateCardForm({ businessName, location, qrType, links }) {
+export function validateCreateCardForm({
+  businessName,
+  location,
+  qrType,
+  links,
+  aiReviewEnabled,
+  businessCategory,
+}) {
   if (!businessName || !businessName.trim()) {
     return 'Business name is required.'
   }
@@ -161,6 +355,19 @@ export function validateCreateCardForm({ businessName, location, qrType, links }
     return 'A valid QR type must be selected.'
   }
 
+  if (qrType === 'google_review') {
+    if (aiReviewEnabled && (!businessCategory || !BUSINESS_CATEGORIES.includes(businessCategory))) {
+      return 'A business category is required when Google Review AI Assistant is enabled.'
+    }
+  } else {
+    if (aiReviewEnabled) {
+      return 'AI Review Assistant is only available for Google Review cards.'
+    }
+    if (businessCategory) {
+      return 'Business category is only applicable for Google Review cards.'
+    }
+  }
+
   // Preprinted cards with 0 links are valid and intentional
   if (!links || links.length === 0) {
     return null
@@ -172,19 +379,41 @@ export function validateCreateCardForm({ businessName, location, qrType, links }
 /**
  * Formats payload for POST /api/cards
  */
-export function formatCreateCardPayload({ businessName, location, qrType, links }) {
-  return {
+export function formatCreateCardPayload({
+  businessName,
+  location,
+  qrType,
+  links,
+  aiReviewEnabled,
+  businessCategory,
+}) {
+  const payload = {
     business_name: businessName.trim(),
     location: location?.trim() || null,
     qr_type: qrType,
-    links: (links || []).map((l, idx) => ({
-      platform: l.platform,
-      destination_url: l.destination_url.trim(),
-      label: l.label?.trim() || undefined,
-      is_enabled: Boolean(l.is_enabled),
-      display_order: idx,
-    })),
+    links: (links || []).map((l, idx) => {
+      let dest = l.destination_url.trim()
+      if (l.platform === 'email') {
+        const norm = normalizeAndValidateEmailDestination(dest)
+        if (norm.valid) dest = norm.destinationUrl
+      }
+      return {
+        platform: l.platform,
+        destination_url: dest,
+        label: l.label?.trim() || undefined,
+        is_enabled: Boolean(l.is_enabled),
+        display_order: idx,
+      }
+    }),
   }
+
+  if (qrType === 'google_review') {
+    payload.ai_review_enabled = Boolean(aiReviewEnabled)
+    payload.business_category =
+      aiReviewEnabled && businessCategory ? businessCategory : (businessCategory || null)
+  }
+
+  return payload
 }
 
 /**
@@ -197,6 +426,8 @@ export function validateEditCardForm({
   links,
   isMainAdmin,
   isConfigured,
+  aiReviewEnabled,
+  businessCategory,
 }) {
   if (!businessName || !businessName.trim()) {
     return 'Business name is required.'
@@ -206,6 +437,19 @@ export function validateEditCardForm({
   }
   if (location && location.trim().length > 200) {
     return 'Location cannot exceed 200 characters.'
+  }
+
+  if (qrType === 'google_review') {
+    if (aiReviewEnabled && (!businessCategory || !BUSINESS_CATEGORIES.includes(businessCategory))) {
+      return 'A business category is required when Google Review AI Assistant is enabled.'
+    }
+  } else {
+    if (aiReviewEnabled) {
+      return 'AI Review Assistant is only available for Google Review cards.'
+    }
+    if (businessCategory) {
+      return 'Business category is only applicable for Google Review cards.'
+    }
   }
 
   // Staff permission guard
@@ -230,18 +474,43 @@ export function validateEditCardForm({
  * Formats payload for PATCH /api/cards/:id
  * (Notice: qr_type is immutable and never included in edit payload)
  */
-export function formatEditCardPayload({ businessName, location, links }) {
-  return {
+export function formatEditCardPayload({
+  businessName,
+  location,
+  links,
+  qrType,
+  aiReviewEnabled,
+  businessCategory,
+}) {
+  const payload = {
     business_name: businessName.trim(),
     location: location?.trim() || null,
-    links: (links || []).map((l, idx) => ({
-      platform: l.platform,
-      destination_url: l.destination_url.trim(),
-      label: l.label?.trim() || undefined,
-      is_enabled: Boolean(l.is_enabled),
-      display_order: idx,
-    })),
+    links: (links || []).map((l, idx) => {
+      let dest = l.destination_url.trim()
+      if (l.platform === 'email') {
+        const norm = normalizeAndValidateEmailDestination(dest)
+        if (norm.valid) dest = norm.destinationUrl
+      }
+      return {
+        platform: l.platform,
+        destination_url: dest,
+        label: l.label?.trim() || undefined,
+        is_enabled: Boolean(l.is_enabled),
+        display_order: idx,
+      }
+    }),
   }
+
+  if (qrType === 'google_review') {
+    if (aiReviewEnabled !== undefined) {
+      payload.ai_review_enabled = Boolean(aiReviewEnabled)
+    }
+    if (businessCategory !== undefined) {
+      payload.business_category = businessCategory || null
+    }
+  }
+
+  return payload
 }
 
 /**

@@ -2,11 +2,14 @@ import { useState } from 'react'
 import {
   QR_TYPE_CONFIG,
   PLATFORM_OPTIONS,
+  BUSINESS_CATEGORY_OPTIONS,
   validateEditCardForm,
   formatEditCardPayload,
 } from '../../utils/card-workflow'
 
 export function EditCardModal({ card, onClose, onCardUpdated, isMainAdmin }) {
+  const cardQrType = card?.qr_type || 'all_in_one'
+  const isGoogleReview = cardQrType === 'google_review'
   const [businessName, setBusinessName] = useState(card?.business_name || '')
   const [location, setLocation] = useState(card?.location || '')
   const [links, setLinks] = useState(
@@ -17,6 +20,12 @@ export function EditCardModal({ card, onClose, onCardUpdated, isMainAdmin }) {
       is_enabled: Boolean(l.is_enabled),
     })) || []
   )
+  const [aiReviewEnabled, setAiReviewEnabled] = useState(
+    isGoogleReview ? Boolean(card?.ai_review_enabled) : false
+  )
+  const [businessCategory, setBusinessCategory] = useState(
+    isGoogleReview ? (card?.business_category || 'restaurant') : null
+  )
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [errorMessage, setErrorMessage] = useState('')
 
@@ -24,7 +33,6 @@ export function EditCardModal({ card, onClose, onCardUpdated, isMainAdmin }) {
     return null
   }
 
-  const cardQrType = card?.qr_type || 'all_in_one'
   const activeQrConfig = QR_TYPE_CONFIG[cardQrType] || QR_TYPE_CONFIG.all_in_one
   const availablePlatforms = PLATFORM_OPTIONS.filter((p) =>
     activeQrConfig.allowedPlatforms.includes(p.value)
@@ -74,6 +82,11 @@ export function EditCardModal({ card, onClose, onCardUpdated, isMainAdmin }) {
     if (isSubmitting) return
 
     setErrorMessage('')
+    const effectiveAiReviewEnabled = isGoogleReview ? aiReviewEnabled : false
+    const effectiveBusinessCategory = isGoogleReview
+      ? (effectiveAiReviewEnabled ? (businessCategory || 'restaurant') : (businessCategory || null))
+      : null
+
     const validationError = validateEditCardForm({
       businessName,
       location,
@@ -81,6 +94,8 @@ export function EditCardModal({ card, onClose, onCardUpdated, isMainAdmin }) {
       links,
       isMainAdmin,
       isConfigured: Boolean(card?.is_configured),
+      aiReviewEnabled: effectiveAiReviewEnabled,
+      businessCategory: effectiveBusinessCategory,
     })
 
     if (validationError) {
@@ -95,6 +110,9 @@ export function EditCardModal({ card, onClose, onCardUpdated, isMainAdmin }) {
         businessName,
         location,
         links,
+        qrType: cardQrType,
+        aiReviewEnabled: isGoogleReview ? effectiveAiReviewEnabled : undefined,
+        businessCategory: isGoogleReview ? effectiveBusinessCategory : undefined,
       })
 
       const response = await fetch(`/api/cards/${card.card_number}`, {
@@ -230,6 +248,51 @@ export function EditCardModal({ card, onClose, onCardUpdated, isMainAdmin }) {
                 maxLength={200}
               />
             </div>
+
+            {/* Google Review AI Assistant Configuration (only for Google Review cards) */}
+            {cardQrType === 'google_review' && (
+              <div className="form-group link-editor-card">
+                <label className="link-enabled-checkbox font-medium">
+                  <input
+                    type="checkbox"
+                    checked={aiReviewEnabled}
+                    onChange={(e) => {
+                      const checked = e.target.checked
+                      setAiReviewEnabled(checked)
+                      if (checked && !businessCategory) {
+                        setBusinessCategory('restaurant')
+                      }
+                    }}
+                    disabled={isSubmitting}
+                  />
+                  <span>Enable Google Review AI Assistant</span>
+                </label>
+                <span className="text-dim text-xs block">
+                  Enable AI-assisted customer review suggestions tailored to your business.
+                </span>
+
+                {aiReviewEnabled && (
+                  <div className="form-group mt-2 mb-0">
+                    <label htmlFor="edit_business_category" className="form-label text-xs">
+                      Business Category <span className="text-rose">*</span>
+                    </label>
+                    <select
+                      id="edit_business_category"
+                      className="form-select"
+                      value={businessCategory || 'restaurant'}
+                      onChange={(e) => setBusinessCategory(e.target.value)}
+                      disabled={isSubmitting}
+                    >
+                      {BUSINESS_CATEGORY_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Destination Links Section */}
             <div className="form-section-header">

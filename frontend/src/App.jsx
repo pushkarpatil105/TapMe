@@ -2,6 +2,8 @@ import { AuthProvider, useAuth, ThemeProvider } from './context'
 import { LoginPage } from './components/LoginPage'
 import { Dashboard } from './components/Dashboard'
 import { LoadingScreen } from './components/LoadingScreen'
+import { NotFoundPage } from './components/NotFoundPage'
+import { isAllowedFrontendRoute } from './utils/route-guard'
 import './index.css'
 
 function AuthFlow() {
@@ -19,11 +21,18 @@ function AuthFlow() {
 }
 
 export default function App() {
+  const pathname = typeof window !== 'undefined' ? window.location.pathname : '/'
+  const isAllowedRoute = isAllowedFrontendRoute(pathname)
+
   return (
     <ThemeProvider>
-      <AuthProvider>
-        <AuthFlow />
-      </AuthProvider>
+      {isAllowedRoute ? (
+        <AuthProvider>
+          <AuthFlow />
+        </AuthProvider>
+      ) : (
+        <NotFoundPage />
+      )}
     </ThemeProvider>
   )
 }

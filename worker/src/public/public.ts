@@ -1,6 +1,7 @@
 import type { AppEnv, QrType } from "../types";
 import { successResponse, errorResponse } from "../utils/responses";
 import { telemetry } from "../diagnostics/telemetry";
+import { normalizeAndValidateEmailDestination, CONSERVATIVE_EMAIL_REGEX } from "../cards/cards";
 
 export interface PublicLink {
   id: string;
@@ -46,8 +47,20 @@ export function escapeHtml(str: string): string {
  * Sanitizes and validates a URL for use in href attributes.
  */
 export function sanitizeHref(urlStr: string): string {
+  if (typeof urlStr !== "string") return "#";
+  const trimmed = urlStr.trim();
+  if (!trimmed || /[\r\n]|%0d|%0a/i.test(trimmed)) return "#";
+
+  if (trimmed.toLowerCase().startsWith("mailto:") || CONSERVATIVE_EMAIL_REGEX.test(trimmed)) {
+    const emailRes = normalizeAndValidateEmailDestination(trimmed);
+    if (emailRes.valid) {
+      return escapeHtml(emailRes.destinationUrl);
+    }
+    return "#";
+  }
+
   try {
-    const parsed = new URL(urlStr);
+    const parsed = new URL(trimmed);
     if (parsed.protocol === "http:" || parsed.protocol === "https:") {
       return escapeHtml(urlStr);
     }
@@ -55,6 +68,202 @@ export function sanitizeHref(urlStr: string): string {
     // invalid URL
   }
   return "#";
+}
+
+/**
+ * Normalizes and validates an email destination, returning the clean email address
+ * without the `mailto:` prefix, or an empty string if invalid.
+ */
+export function getEmailDisplayAddress(rawUrl: string): string {
+  const emailRes = normalizeAndValidateEmailDestination(rawUrl);
+  if (!emailRes.valid) return "";
+  return emailRes.destinationUrl.replace(/^mailto:/i, "");
+}
+
+const COPY_EMAIL_CSS = `
+    .link-card-email {
+      cursor: default;
+    }
+    .link-card-email:hover {
+      transform: none;
+    }
+    .email-address-text {
+      user-select: all;
+      -webkit-user-select: all;
+      word-break: break-all;
+      color: #fbbf24;
+    }
+    .copy-email-btn {
+      appearance: none;
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.16);
+      color: #fde68a;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 10px 14px;
+      min-height: 44px;
+      border-radius: 10px;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+    .copy-email-btn:hover {
+      background: rgba(245, 158, 11, 0.28);
+      border-color: rgba(245, 158, 11, 0.7);
+      color: #ffffff;
+    }
+    .copy-email-btn[data-copy-state="copied"] {
+      background: rgba(16, 185, 129, 0.2);
+      border-color: rgba(16, 185, 129, 0.55);
+      color: #6ee7b7;
+    }
+    .copy-email-btn[data-copy-state="error"] {
+      background: rgba(244, 63, 94, 0.18);
+      border-color: rgba(244, 63, 94, 0.5);
+      color: #fda4af;
+    }
+    .copy-feedback {
+      margin-top: 14px;
+      font-size: 13px;
+      min-height: 18px;
+      color: #94a3b8;
+      word-break: break-word;
+    }
+    .copy-feedback-success {
+      color: #6ee7b7;
+    }
+    .copy-feedback-error {
+      color: #fda4af;
+    }`;
+
+const COPY_EMAIL_CLIENT_SCRIPT = `(function () {
+  function setFeedback(btn, ok, email) {
+    if (btn._copyTimer) {
+      clearTimeout(btn._copyTimer);
+    }
+    var feedbackEl = document.getElementById("copy-feedback");
+    if (ok) {
+      btn.textContent = "Copied!";
+      btn.setAttribute("data-copy-state", "copied");
+      if (feedbackEl) {
+        feedbackEl.textContent = "Copied " + email + " to clipboard.";
+        feedbackEl.className = "copy-feedback copy-feedback-success";
+      }
+    } else {
+      btn.textContent = "Copy failed";
+      btn.setAttribute("data-copy-state", "error");
+      if (feedbackEl) {
+        feedbackEl.textContent = "Automatic copy failed. Please select and copy: " + email;
+        feedbackEl.className = "copy-feedback copy-feedback-error";
+      }
+    }
+    btn._copyTimer = setTimeout(function () {
+      btn.textContent = "Copy Email";
+      btn.removeAttribute("data-copy-state");
+    }, 2000);
+  }
+
+  function fallbackCopy(text) {
+    var textarea = null;
+    try {
+      if (
+        typeof document.createElement !== "function" ||
+        !document.body ||
+        typeof document.execCommand !== "function"
+      ) {
+        return false;
+      }
+      textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.setAttribute("readonly", "");
+      textarea.style.position = "fixed";
+      textarea.style.left = "-9999px";
+      textarea.style.top = "0";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      if (typeof textarea.focus === "function") textarea.focus();
+      if (typeof textarea.select === "function") textarea.select();
+      if (typeof textarea.setSelectionRange === "function") {
+        textarea.setSelectionRange(0, text.length);
+      }
+      return Boolean(document.execCommand("copy"));
+    } catch (e) {
+      return false;
+    } finally {
+      if (textarea && textarea.parentNode) {
+        textarea.parentNode.removeChild(textarea);
+      }
+    }
+  }
+
+  function handleCopyClick(event) {
+    if (event) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+      if (typeof event.stopPropagation === "function") event.stopPropagation();
+    }
+    var btn = this;
+    var email = btn.getAttribute("data-email");
+    if (!email) {
+      setFeedback(btn, false, "");
+      return;
+    }
+
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      try {
+        navigator.clipboard.writeText(email).then(
+          function () {
+            setFeedback(btn, true, email);
+          },
+          function () {
+            setFeedback(btn, fallbackCopy(email), email);
+          }
+        );
+        return;
+      } catch (e) {
+        // Fall through to execCommand fallback
+      }
+    }
+
+    setFeedback(btn, fallbackCopy(email), email);
+  }
+
+  var buttons = document.querySelectorAll(".copy-email-btn");
+  for (var i = 0; i < buttons.length; i++) {
+    buttons[i].addEventListener("click", handleCopyClick);
+  }
+})();`;
+
+/**
+ * Determines whether a destination URL is valid and usable for customer redirection.
+ * Rejects empty strings, newline injection, javascript: / data: schemes, and malformed URLs.
+ * Supports http:, https:, and valid mailto: schemes.
+ */
+export function isValidDestinationUrl(urlStr: unknown): boolean {
+  if (typeof urlStr !== "string") return false;
+  const trimmed = urlStr.trim();
+  if (!trimmed || /[\r\n]|%0d|%0a/i.test(trimmed)) return false;
+
+  if (trimmed.toLowerCase().startsWith("mailto:")) {
+    const emailRes = normalizeAndValidateEmailDestination(trimmed);
+    return emailRes.valid;
+  }
+
+  if (CONSERVATIVE_EMAIL_REGEX.test(trimmed)) {
+    const emailRes = normalizeAndValidateEmailDestination(trimmed);
+    return emailRes.valid;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -157,13 +366,22 @@ export async function getPublicCardByToken(
       display_order: number;
     }>();
 
-  const enabledLinks: PublicLink[] = (linksResult.results || []).map((row) => ({
-    id: row.id,
-    platform: row.platform,
-    label: row.label,
-    destination_url: row.destination_url,
-    display_order: row.display_order,
-  }));
+  const enabledLinks: PublicLink[] = (linksResult.results || [])
+    .filter((row) => isValidDestinationUrl(row.destination_url))
+    .map((row) => {
+      let dest = row.destination_url;
+      if (row.platform === "email" && !dest.toLowerCase().startsWith("mailto:")) {
+        const norm = normalizeAndValidateEmailDestination(dest);
+        if (norm.valid) dest = norm.destinationUrl;
+      }
+      return {
+        id: row.id,
+        platform: row.platform,
+        label: row.label,
+        destination_url: dest,
+        display_order: row.display_order,
+      };
+    });
 
   return {
     valid: true,
@@ -256,10 +474,24 @@ export function renderPublicHtmlPage(options: {
         return { label: "Instagram", badgeBg: "#e1306c", icon: "◎" };
       case "whatsapp":
         return { label: "WhatsApp", badgeBg: "#25d366", icon: "💬" };
+      case "github":
+        return { label: "GitHub", badgeBg: "#24292e", icon: "🐙" };
+      case "linkedin":
+        return { label: "LinkedIn", badgeBg: "#0a66c2", icon: "in" };
+      case "facebook":
+        return { label: "Facebook", badgeBg: "#1877f2", icon: "f" };
+      case "youtube":
+        return { label: "YouTube", badgeBg: "#ff0000", icon: "▶" };
+      case "email":
+        return { label: "Email", badgeBg: "#f59e0b", icon: "✉" };
+      case "website":
+        return { label: "Website", badgeBg: "#0284c7", icon: "🌐" };
       default:
         return { label: "Website", badgeBg: "#38bdf8", icon: "↗" };
     }
   };
+
+  const hasEmailLinks = links.some((l) => l.platform === "email");
 
   const linksHtml =
     links.length > 0
@@ -268,6 +500,19 @@ export function renderPublicHtmlPage(options: {
             .map((link) => {
               const meta = getPlatformMeta(link.platform);
               const label = escapeHtml(link.label || meta.label);
+              if (link.platform === "email") {
+                const emailAddress = getEmailDisplayAddress(link.destination_url);
+                const escapedEmail = escapeHtml(emailAddress);
+                return `
+              <div class="link-card link-card-email" data-platform="email">
+                <div class="link-icon" style="background:${meta.badgeBg};">${meta.icon}</div>
+                <div class="link-details">
+                  <div class="link-label">${label}</div>
+                  <div class="link-meta email-address-text">${escapedEmail}</div>
+                </div>
+                <button type="button" class="copy-email-btn" data-email="${escapedEmail}" aria-label="Copy email address ${escapedEmail}">Copy Email</button>
+              </div>`;
+              }
               const safeUrl = sanitizeHref(link.destination_url);
               return `
               <a href="${safeUrl}" class="link-card">
@@ -386,6 +631,7 @@ export function renderPublicHtmlPage(options: {
     .link-details {
       flex: 1;
       text-align: left;
+      min-width: 0;
     }
     .link-label {
       font-size: 15px;
@@ -405,7 +651,7 @@ export function renderPublicHtmlPage(options: {
       margin-top: 28px;
       font-size: 12px;
       color: #64748b;
-    }
+    }${hasEmailLinks ? COPY_EMAIL_CSS : ""}
   </style>
 </head>
 <body>
@@ -415,8 +661,162 @@ export function renderPublicHtmlPage(options: {
     ${escapedSubtitle ? `<p class="subtitle">${escapedSubtitle}</p>` : ""}
     ${escapedMessage ? `<div class="message-box">${escapedMessage}</div>` : ""}
     ${linksHtml}
+    ${hasEmailLinks ? '<div class="copy-feedback" id="copy-feedback" role="status" aria-live="polite"></div>' : ""}
+    <div class="footer">TapMe Smart Business Platform</div>
+  </div>${hasEmailLinks ? `\n  <script>${COPY_EMAIL_CLIENT_SCRIPT}</script>` : ""}
+</body>
+</html>`;
+}
+
+/**
+ * Options for rendering the single-destination email contact landing page.
+ */
+export interface SingleEmailPageOptions {
+  businessName: string;
+  emailDestination: string;
+  label?: string;
+}
+
+/**
+ * Renders a high-aesthetic, mobile-friendly customer page for an All-in-One card
+ * with exactly one enabled email destination.
+ * - Displays the business name and validated email address clearly (without mailto:).
+ * - Provides a prominent Copy Email button with Clipboard API + execCommand fallback.
+ * - Does not attempt automatic mailto: navigation or launch external applications.
+ */
+export function renderSingleEmailHtmlPage(options: SingleEmailPageOptions): string {
+  const { businessName, emailDestination, label } = options;
+  const escapedBusinessName = escapeHtml(businessName);
+
+  const cleanEmail = getEmailDisplayAddress(emailDestination);
+  const escapedCleanEmail = escapeHtml(cleanEmail);
+  const escapedLabel = escapeHtml(label || "Email");
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${escapedBusinessName} — Email Contact | TapMe</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background-color: #0b0f19;
+      color: #f1f5f9;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 24px 16px;
+    }
+    .card-wrapper {
+      width: 100%;
+      max-width: 440px;
+      background: #111827;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 20px;
+      padding: 32px 24px;
+      box-shadow: 0 20px 40px -15px rgba(0, 0, 0, 0.5);
+      text-align: center;
+    }
+    .brand-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: #38bdf8;
+      background: rgba(56, 189, 248, 0.1);
+      padding: 4px 10px;
+      border-radius: 9999px;
+      margin-bottom: 20px;
+    }
+    .heading {
+      font-size: 22px;
+      font-weight: 700;
+      color: #ffffff;
+      margin-bottom: 6px;
+      word-break: break-word;
+    }
+    .subtitle {
+      font-size: 14px;
+      color: #94a3b8;
+      margin-bottom: 24px;
+      line-height: 1.5;
+    }
+    .links-container {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin-top: 8px;
+    }
+    .link-card {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 16px 18px;
+      background: rgba(245, 158, 11, 0.08);
+      border: 1px solid rgba(245, 158, 11, 0.25);
+      border-radius: 14px;
+      color: #ffffff;
+    }
+    .link-icon {
+      width: 42px;
+      height: 42px;
+      border-radius: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 20px;
+      font-weight: bold;
+      color: #ffffff;
+      background: #f59e0b;
+      flex-shrink: 0;
+    }
+    .link-details {
+      flex: 1;
+      text-align: left;
+      min-width: 0;
+    }
+    .link-label {
+      font-size: 15px;
+      font-weight: 600;
+      color: #ffffff;
+    }
+    .link-meta {
+      font-size: 13px;
+      margin-top: 2px;
+    }
+    .footer {
+      margin-top: 28px;
+      font-size: 12px;
+      color: #64748b;
+    }${COPY_EMAIL_CSS}
+  </style>
+</head>
+<body>
+  <div class="card-wrapper">
+    <div class="brand-badge">TapMe Card</div>
+    <h1 class="heading">${escapedBusinessName}</h1>
+    <p class="subtitle">Contact via Email</p>
+    <div class="links-container">
+      <div class="link-card link-card-email" data-platform="email">
+        <div class="link-icon">✉</div>
+        <div class="link-details">
+          <div class="link-label">${escapedLabel}</div>
+          <div class="link-meta email-address-text" id="email-address-display">${escapedCleanEmail}</div>
+        </div>
+        <button type="button" class="copy-email-btn" id="copy-email-btn" data-email="${escapedCleanEmail}" aria-label="Copy email address ${escapedCleanEmail}">Copy Email</button>
+      </div>
+    </div>
+    <div class="copy-feedback" id="copy-feedback" role="status" aria-live="polite"></div>
     <div class="footer">TapMe Smart Business Platform</div>
   </div>
+  <script>${COPY_EMAIL_CLIENT_SCRIPT}</script>
 </body>
 </html>`;
 }
@@ -551,8 +951,72 @@ export async function handlePublicRedirect(
     });
   }
 
-  // 7. All-In-One: ALWAYS render the destination selection page
-  // (Applies even when exactly one destination is enabled; never automatically 302 redirects)
+  // 7. All-In-One card behaviour:
+  // - 0 enabled destinations: caught by step 5 above (returns 404 unconfigured/unavailable)
+  // - 1 enabled destination:
+  //   * If email destination: returns HTTP 200 HTML with safe auto-navigation and visible fallback
+  //   * If non-email destination: directly redirects HTTP 302 to the single destination
+  // - 2 or more enabled destinations: display the destination-selection page
+  if (card.enabledLinks.length === 1) {
+    const singleLink = card.enabledLinks[0];
+    const destination = singleLink.destination_url;
+
+    // Record scan event; scan failure does NOT block redirect
+    await recordScanEvent(env, card.cardNumber, request);
+    telemetry.recordRedirectMetric("success");
+
+    const isEmailDestination =
+      singleLink.platform === "email" ||
+      destination.toLowerCase().startsWith("mailto:") ||
+      CONSERVATIVE_EMAIL_REGEX.test(destination);
+
+    if (isEmailDestination) {
+      if (shouldReturnJson(request, url)) {
+        return Response.json(
+          {
+            success: true,
+            data: {
+              status: "single",
+              business_name: card.businessName,
+              link: singleLink,
+            },
+          },
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "Cache-Control": "no-store",
+            },
+          }
+        );
+      }
+
+      const html = renderSingleEmailHtmlPage({
+        businessName: card.businessName,
+        emailDestination: destination,
+        label: singleLink.label,
+      });
+
+      return new Response(html, {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-cache, no-store, must-revalidate",
+        },
+      });
+    }
+
+    // Direct HTTP 302 redirect to the destination only (no selection page)
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: destination,
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+      },
+    });
+  }
+
+  // 2 or more enabled destinations: render the destination selection page
   await recordScanEvent(env, card.cardNumber, request);
   telemetry.recordRedirectMetric("success");
 

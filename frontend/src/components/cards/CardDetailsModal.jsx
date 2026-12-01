@@ -82,8 +82,21 @@ export function CardDetailsModal({
         return 'Instagram'
       case 'whatsapp':
         return 'WhatsApp'
+      case 'github':
+        return 'GitHub'
+      case 'linkedin':
+        return 'LinkedIn'
+      case 'facebook':
+        return 'Facebook'
+      case 'youtube':
+        return 'YouTube'
+      case 'email':
+        return 'Email'
+      case 'website':
+        return 'Website'
+      case 'other':
       default:
-        return 'Website / Other'
+        return 'Other'
     }
   }
 
@@ -174,6 +187,25 @@ export function CardDetailsModal({
                     </span>
                   </div>
                 </div>
+                {card.qr_type === 'google_review' && (
+                  <div className="details-item">
+                    <span className="details-label">AI Review Assistant</span>
+                    <span
+                      className={`status-pill ${
+                        card.ai_review_enabled ? 'status-active' : 'status-inactive'
+                      }`}
+                    >
+                      {card.ai_review_enabled
+                        ? `Enabled (${
+                            card.business_category
+                              ? card.business_category.charAt(0).toUpperCase() +
+                                card.business_category.slice(1)
+                              : 'Standard'
+                          })`
+                        : 'Disabled'}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* QR Code & Permanent Redirect */}
@@ -219,8 +251,8 @@ export function CardDetailsModal({
                           <span className="link-label-text">{link.label}</span>
                           <a
                             href={link.destination_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
+                            target={link.platform === 'email' ? undefined : '_blank'}
+                            rel={link.platform === 'email' ? undefined : 'noopener noreferrer'}
                             className="link-url-text"
                           >
                             {link.destination_url}

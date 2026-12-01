@@ -10,6 +10,7 @@ import {
   formatCardNumber,
   validateLinksInput,
   sanitizeUrlForAudit,
+  normalizeAndValidateEmailDestination,
 } from "./cards";
 import { createSession, createSessionCookie } from "../auth/session";
 import worker from "../index";
@@ -110,8 +111,8 @@ describe("Destination Links Validation", () => {
   it("rejects invalid platform", () => {
     const res = validateLinksInput([
       {
-        platform: "facebook",
-        destination_url: "https://facebook.com",
+        platform: "tiktok" as any,
+        destination_url: "https://tiktok.com/@test",
       },
     ]);
     expect(res.valid).toBe(false);
@@ -3106,6 +3107,538 @@ describe("Card Lifecycle Management & Filtering", () => {
 
       expect(pubRes.status).toBe(302);
       expect(pubRes.headers.get("Location")).toBe(dest);
+    });
+  });
+
+  describe("Migration 0004 — Platform Expansion & AI Review Assistant Configuration", () => {
+    describe("1. Platform Expansion Validation", () => {
+      it("accepts all 10 supported platforms with correct default labels", () => {
+        const allPlatforms: Array<{ platform: any; destination_url: string; expectedLabel: string }> = [
+          { platform: "google_reviews", destination_url: "https://g.page/r/test", expectedLabel: "Google Reviews" },
+          { platform: "instagram", destination_url: "https://instagram.com/test", expectedLabel: "Instagram" },
+          { platform: "whatsapp", destination_url: "https://wa.me/1234567890", expectedLabel: "WhatsApp" },
+          { platform: "github", destination_url: "https://github.com/test", expectedLabel: "GitHub" },
+          { platform: "linkedin", destination_url: "https://linkedin.com/in/test", expectedLabel: "LinkedIn" },
+          { platform: "facebook", destination_url: "https://facebook.com/test", expectedLabel: "Facebook" },
+          { platform: "youtube", destination_url: "https://youtube.com/@test", expectedLabel: "YouTube" },
+          { platform: "email", destination_url: "contact@example.com", expectedLabel: "Email" },
+          { platform: "website", destination_url: "https://example.com", expectedLabel: "Website" },
+          { platform: "other", destination_url: "https://custom.site.com", expectedLabel: "Website" },
+        ];
+
+        const res = validateLinksInput(allPlatforms);
+        expect(res.valid).toBe(true);
+        if (res.valid) {
+          expect(res.links).toHaveLength(10);
+          for (let i = 0; i < allPlatforms.length; i++) {
+            expect(res.links[i].platform).toBe(allPlatforms[i].platform);
+            expect(res.links[i].label).toBe(allPlatforms[i].expectedLabel);
+          }
+        }
+      });
+
+      it("enforces single link limit for each non-other platform", () => {
+        const singlePlatforms = ["github", "linkedin", "facebook", "youtube", "email", "website"];
+        for (const p of singlePlatforms) {
+          const dest1 = p === "email" ? "user1@example.com" : `https://${p}.com/1`;
+          const dest2 = p === "email" ? "user2@example.com" : `https://${p}.com/2`;
+          const res = validateLinksInput([
+            { platform: p as any, destination_url: dest1 },
+            { platform: p as any, destination_url: dest2 },
+          ]);
+          expect(res.valid).toBe(false);
+          if (!res.valid) {
+            expect(res.error).toMatch(/at most one|Only one/i);
+          }
+        }
+      });
+
+      it("permits multiple links for the 'other' platform", () => {
+        const res = validateLinksInput([
+          { platform: "other", destination_url: "https://site1.example.com", label: "Link 1" },
+          { platform: "other", destination_url: "https://site2.example.com", label: "Link 2" },
+          { platform: "other", destination_url: "https://site3.example.com", label: "Link 3" },
+        ]);
+        expect(res.valid).toBe(true);
+        if (res.valid) {
+          expect(res.links).toHaveLength(3);
+        }
+      });
+
+      it("rejects unsupported platforms", () => {
+        const invalidPlatforms = ["tiktok", "twitter", "snapchat", "pinterest", "threads", "discord"];
+        for (const p of invalidPlatforms) {
+          const res = validateLinksInput([
+            { platform: p as any, destination_url: `https://${p}.com/test` },
+          ]);
+          expect(res.valid).toBe(false);
+        }
+      });
+    });
+
+    describe("2. Email Destination Validation & Security", () => {
+      it("normalizes email to mailto: preserving local case and lowercasing domain", () => {
+        const res1 = validateLinksInput([
+          { platform: "email", destination_url: "Customer.Service@Company.COM" },
+        ]);
+        expect(res1.valid).toBe(true);
+        if (res1.valid) {
+          expect(res1.links[0].destination_url).toBe("mailto:Customer.Service@company.com");
+        }
+
+        const res2 = validateLinksInput([
+          { platform: "email", destination_url: "mailto:Support.Lead@Help.ORG" },
+        ]);
+        expect(res2.valid).toBe(true);
+        if (res2.valid) {
+          expect(res2.links[0].destination_url).toBe("mailto:Support.Lead@help.org");
+        }
+      });
+
+      it("rejects email with CRLF injection, line breaks, or URL encoded line breaks", () => {
+        const malicious = [
+          "user@example.com\r\nBcc: evil@attacker.com",
+          "user@example.com\nBcc: evil@attacker.com",
+          "user@example.com\rBcc: evil@attacker.com",
+          "user@example.com%0d%0aBcc: evil@attacker.com",
+          "user@example.com%0ABcc: evil@attacker.com",
+          "user@example.com%0Dbcc: evil@attacker.com",
+        ];
+        for (const dest of malicious) {
+          const res = validateLinksInput([{ platform: "email", destination_url: dest }]);
+          expect(res.valid).toBe(false);
+          if (!res.valid) {
+            expect(res.error).toMatch(/CRLF|line breaks|header injection|valid email/i);
+          }
+        }
+      });
+
+      it("rejects email with query parameters or fragments", () => {
+        const invalid = [
+          "user@example.com?subject=Hello",
+          "user@example.com?body=World",
+          "user@example.com#section",
+          "mailto:user@example.com?cc=other@example.com",
+        ];
+        for (const dest of invalid) {
+          const res = validateLinksInput([{ platform: "email", destination_url: dest }]);
+          expect(res.valid).toBe(false);
+          if (!res.valid) {
+            expect(res.error).toMatch(/query|fragment|valid email/i);
+          }
+        }
+      });
+
+      it("rejects malformed email addresses", () => {
+        const malformed = [
+          "notanemail",
+          "@nodomain.com",
+          "user@",
+          "user@.com",
+          "user@domain..com",
+          "user space@domain.com",
+          "user@domain",
+        ];
+        for (const dest of malformed) {
+          const res = validateLinksInput([{ platform: "email", destination_url: dest }]);
+          expect(res.valid).toBe(false);
+        }
+      });
+
+      it("enforces local-part length boundaries (64 accept, 65 reject)", () => {
+        const local64 = "a".repeat(64) + "@example.com";
+        const res64 = normalizeAndValidateEmailDestination(local64);
+        expect(res64.valid).toBe(true);
+        if (res64.valid) {
+          expect(res64.destinationUrl).toBe(`mailto:${local64}`);
+        }
+        const linkRes64 = validateLinksInput([{ platform: "email", destination_url: local64 }]);
+        expect(linkRes64.valid).toBe(true);
+
+        const local65 = "a".repeat(65) + "@example.com";
+        const res65 = normalizeAndValidateEmailDestination(local65);
+        expect(res65.valid).toBe(false);
+        if (!res65.valid) {
+          expect(res65.error).toContain("local part must be between 1 and 64 characters");
+        }
+        const linkRes65 = validateLinksInput([{ platform: "email", destination_url: local65 }]);
+        expect(linkRes65.valid).toBe(false);
+      });
+
+      it("enforces total email length boundaries (254 accept, 255 reject)", () => {
+        // Construct valid 254-character email: 64 local + 1 '@' + 189 domain = 254
+        const local = "a".repeat(64);
+        const domain189 = "b".repeat(60) + "." + "c".repeat(60) + "." + "d".repeat(60) + ".domain";
+        const email254 = `${local}@${domain189}`;
+        expect(email254.length).toBe(254);
+
+        const res254 = normalizeAndValidateEmailDestination(email254);
+        expect(res254.valid).toBe(true);
+        if (res254.valid) {
+          expect(res254.destinationUrl).toBe(`mailto:${email254}`);
+        }
+        const linkRes254 = validateLinksInput([{ platform: "email", destination_url: email254 }]);
+        expect(linkRes254.valid).toBe(true);
+
+        // Also test with mailto: prefix where inner email is 254 chars
+        const mailto254 = `mailto:${email254}`;
+        const resMailto254 = normalizeAndValidateEmailDestination(mailto254);
+        expect(resMailto254.valid).toBe(true);
+
+        // 255-character email
+        const domain190 = "b".repeat(61) + "." + "c".repeat(60) + "." + "d".repeat(60) + ".domain";
+        const email255 = `${local}@${domain190}`;
+        expect(email255.length).toBe(255);
+
+        const res255 = normalizeAndValidateEmailDestination(email255);
+        expect(res255.valid).toBe(false);
+        if (!res255.valid) {
+          expect(res255.error).toContain("exceeds maximum length of 254 characters");
+        }
+        const linkRes255 = validateLinksInput([{ platform: "email", destination_url: email255 }]);
+        expect(linkRes255.valid).toBe(false);
+      });
+
+      it("rejects domain labels starting or ending with hyphens", () => {
+        const hyphenStart = ["user@-example.com", "user@sub.-example.com", "mailto:user@-example.com"];
+        for (const dest of hyphenStart) {
+          const res = normalizeAndValidateEmailDestination(dest);
+          expect(res.valid).toBe(false);
+          if (!res.valid) {
+            expect(res.error).toContain("Domain labels cannot begin or end with hyphens");
+          }
+          const linkRes = validateLinksInput([{ platform: "email", destination_url: dest }]);
+          expect(linkRes.valid).toBe(false);
+        }
+
+        const hyphenEnd = ["user@example-.com", "user@sub-.example.com", "mailto:user@example-.com"];
+        for (const dest of hyphenEnd) {
+          const res = normalizeAndValidateEmailDestination(dest);
+          expect(res.valid).toBe(false);
+          if (!res.valid) {
+            expect(res.error).toContain("Domain labels cannot begin or end with hyphens");
+          }
+          const linkRes = validateLinksInput([{ platform: "email", destination_url: dest }]);
+          expect(linkRes.valid).toBe(false);
+        }
+      });
+    });
+
+    describe("3. Google Review AI Assistant Configuration", () => {
+      it("creates google_review card with AI review enabled and valid business category", async () => {
+        const res = await createCard(
+          testEnv,
+          mainAdminId,
+          {
+            business_name: "Grand Hotel",
+            qr_type: "google_review",
+            ai_review_enabled: true,
+            business_category: "hotel",
+            links: [{ platform: "google_reviews", destination_url: "https://g.page/r/grandhotel" }],
+          },
+          { business_name: "Grand Hotel", qr_type: "google_review", ai_review_enabled: true, business_category: "hotel" }
+        );
+
+        expect(res.success).toBe(true);
+        if (res.success) {
+          expect(res.card.qr_type).toBe("google_review");
+          expect(res.card.ai_review_enabled).toBe(true);
+          expect(res.card.business_category).toBe("hotel");
+        }
+      });
+
+      it("rejects enabling AI review without business category on google_review card", async () => {
+        const res = await createCard(
+          testEnv,
+          mainAdminId,
+          {
+            business_name: "Missing Cat Cafe",
+            qr_type: "google_review",
+            ai_review_enabled: true,
+            links: [{ platform: "google_reviews", destination_url: "https://g.page/r/missingcat" }],
+          },
+          { business_name: "Missing Cat Cafe", qr_type: "google_review", ai_review_enabled: true }
+        );
+
+        expect(res.success).toBe(false);
+        if (!res.success) {
+          expect(res.status).toBe(400);
+          expect(res.error).toMatch(/business_category is required/i);
+        }
+      });
+
+      it("rejects invalid business category on google_review card", async () => {
+        const res = await createCard(
+          testEnv,
+          mainAdminId,
+          {
+            business_name: "Invalid Category Bistro",
+            qr_type: "google_review",
+            ai_review_enabled: true,
+            business_category: "supermarket" as any,
+            links: [{ platform: "google_reviews", destination_url: "https://g.page/r/bistro" }],
+          },
+          { business_name: "Invalid Category Bistro", qr_type: "google_review", ai_review_enabled: true, business_category: "supermarket" }
+        );
+
+        expect(res.success).toBe(false);
+        if (!res.success) {
+          expect(res.status).toBe(400);
+          expect(res.error).toMatch(/business_category must be one of/i);
+        }
+      });
+
+      it("rejects AI review assistant on non-google_review cards", async () => {
+        const nonGoogleTypes: Array<"all_in_one" | "instagram" | "whatsapp"> = ["all_in_one", "instagram", "whatsapp"];
+        for (const qr_type of nonGoogleTypes) {
+          const res = await createCard(
+            testEnv,
+            mainAdminId,
+            {
+              business_name: `Non Google ${qr_type}`,
+              qr_type,
+              ai_review_enabled: true,
+              business_category: "restaurant",
+            },
+            { business_name: `Non Google ${qr_type}`, qr_type, ai_review_enabled: true, business_category: "restaurant" }
+          );
+
+          expect(res.success).toBe(false);
+          if (!res.success) {
+            expect(res.status).toBe(400);
+            expect(res.error).toMatch(/AI Review can only be enabled for google_review cards/i);
+          }
+        }
+      });
+
+      it("updates card preserving business_category when ai_review_enabled is toggled off", async () => {
+        const created = await createCard(
+          testEnv,
+          mainAdminId,
+          {
+            business_name: "Toggle AI Cafe",
+            qr_type: "google_review",
+            ai_review_enabled: true,
+            business_category: "cafe",
+            links: [{ platform: "google_reviews", destination_url: "https://g.page/r/togglecafe" }],
+          },
+          { business_name: "Toggle AI Cafe", qr_type: "google_review", ai_review_enabled: true, business_category: "cafe" }
+        );
+        expect(created.success).toBe(true);
+        if (!created.success) return;
+
+        // Update card: toggle ai_review_enabled to false without passing new business_category
+        const updated = await updateCard(
+          testEnv,
+          created.card.card_number,
+          mainAdminId,
+          {
+            business_name: "Toggle AI Cafe Updated",
+            ai_review_enabled: false,
+          },
+          { business_name: "Toggle AI Cafe Updated", ai_review_enabled: false }
+        );
+
+        expect(updated.success).toBe(true);
+        if (updated.success) {
+          expect(updated.card.ai_review_enabled).toBe(false);
+          expect(updated.card.business_category).toBe("cafe");
+        }
+
+        // Verify directly from DB query
+        const fetched = await getCardByIdOrToken(testEnv, created.card.card_number);
+        expect(fetched).not.toBeNull();
+        expect(fetched!.ai_review_enabled).toBe(false);
+        expect(fetched!.business_category).toBe("cafe");
+      });
+
+      it("includes ai_review_enabled and business_category in token lookup response", async () => {
+        const created = await createCard(
+          testEnv,
+          mainAdminId,
+          {
+            business_name: "Lookup AI Salon",
+            qr_type: "google_review",
+            ai_review_enabled: true,
+            business_category: "salon",
+            links: [{ platform: "google_reviews", destination_url: "https://g.page/r/salona" }],
+          },
+          { business_name: "Lookup AI Salon", qr_type: "google_review", ai_review_enabled: true, business_category: "salon" }
+        );
+        expect(created.success).toBe(true);
+        if (!created.success) return;
+
+        // Lookup via token with staff cookie
+        const lookupRes = await worker.fetch(
+          new Request(`http://localhost:8787/api/cards/lookup-by-token/${created.card.public_token}`, {
+            headers: { Cookie: staffCookie },
+          }),
+          testEnv,
+          { waitUntil: () => {}, passThroughOnException: () => {} } as any
+        );
+
+        expect(lookupRes.status).toBe(200);
+        const data: any = await lookupRes.json();
+        expect(data.success).toBe(true);
+        expect(data.data.ai_review_enabled).toBe(true);
+        expect(data.data.business_category).toBe("salon");
+      });
+
+      describe("4. Non-Google Card Creation & AI Field Isolation Regression (Phase 1C.2.4)", () => {
+        it("1. successfully creates non-google_review cards with both AI fields omitted (applies default false and null)", async () => {
+          const nonGoogleTypes: Array<"all_in_one" | "instagram" | "whatsapp"> = ["all_in_one", "instagram", "whatsapp"];
+          for (const qr_type of nonGoogleTypes) {
+            const res = await createCard(
+              testEnv,
+              mainAdminId,
+              {
+                business_name: `Omitted AI ${qr_type}`,
+                qr_type,
+                links: [],
+              },
+              { business_name: `Omitted AI ${qr_type}`, qr_type }
+            );
+
+            expect(res.success).toBe(true);
+            if (res.success) {
+              expect(res.card.qr_type).toBe(qr_type);
+              expect(res.card.ai_review_enabled).toBe(false);
+              expect(res.card.business_category).toBeNull();
+
+              // Verify directly from local SQLite
+              const rawRow = await testEnv.DB.prepare(
+                "SELECT ai_review_enabled, business_category FROM cards WHERE card_number = ?"
+              )
+                .bind(res.card.card_number)
+                .first<{ ai_review_enabled: number; business_category: string | null }>();
+
+              expect(rawRow).not.toBeNull();
+              expect(rawRow!.ai_review_enabled).toBe(0);
+              expect(rawRow!.business_category).toBeNull();
+            }
+          }
+        });
+
+        it("2. rejects instagram card with explicit ai_review_enabled: true (HTTP 400)", async () => {
+          const res = await createCard(
+            testEnv,
+            mainAdminId,
+            {
+              business_name: "Explicit AI True Instagram",
+              qr_type: "instagram",
+              ai_review_enabled: true,
+              links: [{ platform: "instagram", destination_url: "https://instagram.com/fashion" }],
+            },
+            { business_name: "Explicit AI True Instagram", qr_type: "instagram", ai_review_enabled: true }
+          );
+
+          expect(res.success).toBe(false);
+          if (!res.success) {
+            expect(res.status).toBe(400);
+            expect(res.error).toMatch(/AI Review can only be enabled for google_review cards/i);
+          }
+        });
+
+        it("3. rejects instagram card with explicit non-null business_category (HTTP 400)", async () => {
+          const res = await createCard(
+            testEnv,
+            mainAdminId,
+            {
+              business_name: "Explicit Category Instagram",
+              qr_type: "instagram",
+              business_category: "restaurant",
+              links: [{ platform: "instagram", destination_url: "https://instagram.com/foodie" }],
+            },
+            { business_name: "Explicit Category Instagram", qr_type: "instagram", business_category: "restaurant" }
+          );
+
+          expect(res.success).toBe(false);
+          if (!res.success) {
+            expect(res.status).toBe(400);
+            expect(res.error).toMatch(/business_category can only be set for google_review cards/i);
+          }
+        });
+
+        it("4. successfully creates non-google_review card with explicit false and null AI configuration", async () => {
+          const res = await createCard(
+            testEnv,
+            mainAdminId,
+            {
+              business_name: "Explicit Safe Non-Google",
+              qr_type: "all_in_one",
+              ai_review_enabled: false,
+              business_category: null,
+              links: [],
+            },
+            { business_name: "Explicit Safe Non-Google", qr_type: "all_in_one", ai_review_enabled: false, business_category: null }
+          );
+
+          expect(res.success).toBe(true);
+          if (res.success) {
+            expect(res.card.ai_review_enabled).toBe(false);
+            expect(res.card.business_category).toBeNull();
+          }
+        });
+
+        it("5. rejects updating non-google_review card with invalid AI settings but allows clean edits", async () => {
+          // Create clean Instagram card
+          const created = await createCard(
+            testEnv,
+            mainAdminId,
+            {
+              business_name: "Original Clean Insta",
+              qr_type: "instagram",
+              links: [{ platform: "instagram", destination_url: "https://instagram.com/clean" }],
+            },
+            { business_name: "Original Clean Insta", qr_type: "instagram" }
+          );
+          expect(created.success).toBe(true);
+          if (!created.success) return;
+
+          // Reject update with ai_review_enabled: true
+          const updateAiTrue = await updateCard(
+            testEnv,
+            created.card.card_number,
+            mainAdminId,
+            { ai_review_enabled: true },
+            { ai_review_enabled: true }
+          );
+          expect(updateAiTrue.success).toBe(false);
+          if (!updateAiTrue.success) {
+            expect(updateAiTrue.status).toBe(400);
+            expect(updateAiTrue.error).toMatch(/AI Review can only be enabled for google_review cards/i);
+          }
+
+          // Reject update with business_category: "salon"
+          const updateCategory = await updateCard(
+            testEnv,
+            created.card.card_number,
+            mainAdminId,
+            { business_category: "salon" },
+            { business_category: "salon" }
+          );
+          expect(updateCategory.success).toBe(false);
+          if (!updateCategory.success) {
+            expect(updateCategory.status).toBe(400);
+            expect(updateCategory.error).toMatch(/business_category can only be set for google_review cards/i);
+          }
+
+          // Allow clean update without AI fields
+          const cleanUpdate = await updateCard(
+            testEnv,
+            created.card.card_number,
+            mainAdminId,
+            { business_name: "Updated Clean Insta" },
+            { business_name: "Updated Clean Insta" }
+          );
+          expect(cleanUpdate.success).toBe(true);
+          if (cleanUpdate.success) {
+            expect(cleanUpdate.card.business_name).toBe("Updated Clean Insta");
+            expect(cleanUpdate.card.ai_review_enabled).toBe(false);
+            expect(cleanUpdate.card.business_category).toBeNull();
+          }
+        });
+      });
     });
   });
 });

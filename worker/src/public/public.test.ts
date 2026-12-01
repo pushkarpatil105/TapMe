@@ -3,7 +3,14 @@ import { env } from "cloudflare:workers";
 import type { AppEnv } from "../types";
 import { createCard } from "../cards/cards";
 import { createSession, createSessionCookie } from "../auth/session";
-import { recordScanEvent, isValidPublicToken, shouldIgnoreScan } from "./public";
+import {
+  recordScanEvent,
+  isValidPublicToken,
+  shouldIgnoreScan,
+  renderSingleEmailHtmlPage,
+  isValidDestinationUrl,
+  sanitizeHref,
+} from "./public";
 import worker from "../index";
 
 const testEnv = env as AppEnv;
@@ -462,16 +469,14 @@ describe("Public Redirect System — Endpoints & Integration", () => {
 
     const token = created.card.public_token;
 
-    // For all_in_one, /r/:token always renders the selection page (HTTP 200) with only enabled links
+    // For all_in_one with exactly 1 enabled link (and 1 disabled link), /r/:token directly redirects (HTTP 302) to the single enabled link
     const res = await worker.fetch(new Request(`http://localhost:8787/r/${token}`, { redirect: "manual" }), testEnv, {
       waitUntil: () => {},
       passThroughOnException: () => {},
     } as any);
 
-    expect(res.status).toBe(200);
-    const html = await res.text();
-    expect(html).toContain("https://g.page/mixed-enabled");
-    expect(html).not.toContain("https://instagram.com/mixed-disabled");
+    expect(res.status).toBe(302);
+    expect(res.headers.get("Location")).toBe("https://g.page/mixed-enabled");
 
     // Customer API excludes disabled links
     const resApi = await worker.fetch(new Request(`http://localhost:8787/api/public/cards/${token}`), testEnv, {
@@ -966,7 +971,7 @@ describe("Phase 3: Immutable QR Types and Redirect Behavior", () => {
     expect(html).toContain("Destinations are not currently available");
   });
 
-  it("All-in-one: 1 enabled link returns HTTP 200 selection page (never HTTP 302)", async () => {
+  it("All-in-one: 1 enabled link directly redirects HTTP 302 to the single destination", async () => {
     const url = "https://example.com/one-and-only";
     const created = await createCard(
       testEnv,
@@ -985,24 +990,10 @@ describe("Phase 3: Immutable QR Types and Redirect Behavior", () => {
       redirect: "manual",
     }), testEnv, { waitUntil: () => {}, passThroughOnException: () => {} } as any);
 
-    // Must be HTTP 200 - NEVER 302!
-    expect(res.status).toBe(200);
-    expect(res.headers.get("Location")).toBeNull();
-    const html = await res.text();
-    expect(html).toContain("All In One Single Destination");
-    expect(html).toContain(url);
-    expect(html).toContain("Our Website");
-
-    // Also verify JSON client response
-    const resJson = await worker.fetch(new Request(`http://localhost:8787/r/${created.card.public_token}`, {
-      headers: { Accept: "application/json" },
-    }), testEnv, { waitUntil: () => {}, passThroughOnException: () => {} } as any);
-
-    expect(resJson.status).toBe(200);
-    const json = (await resJson.json()) as any;
-    expect(json.success).toBe(true);
-    expect(json.data.status).toBe("multiple");
-    expect(json.data.links).toHaveLength(1);
+    // Must be HTTP 302 redirect directly to the single destination
+    expect(res.status).toBe(302);
+    expect(res.headers.get("Location")).toBe(url);
+    expect(res.headers.get("Cache-Control")).toContain("no-store");
   });
 
   it("All-in-one: multiple enabled links return HTTP 200 selection page", async () => {
@@ -1114,5 +1105,950 @@ describe("Phase 3: Immutable QR Types and Redirect Behavior", () => {
     expect(json.data.created_by).toBeUndefined();
     expect(json.data.public_token).toBeUndefined();
     expect(json.data.qr_type).toBe("google_review");
+  });
+
+  it("renders all 10 platform types on all_in_one selection page without target=_blank", async () => {
+    const created = await createCard(
+      testEnv,
+      mainAdminId,
+      {
+        business_name: "Ten Platform Mega Hub",
+        qr_type: "all_in_one",
+        links: [
+          { platform: "google_reviews", destination_url: "https://g.page/r/test", label: "Google" },
+          { platform: "instagram", destination_url: "https://instagram.com/test", label: "Instagram" },
+          { platform: "whatsapp", destination_url: "https://wa.me/1234567890", label: "WhatsApp" },
+          { platform: "github", destination_url: "https://github.com/test", label: "GitHub" },
+          { platform: "linkedin", destination_url: "https://linkedin.com/in/test", label: "LinkedIn" },
+          { platform: "facebook", destination_url: "https://facebook.com/test", label: "Facebook" },
+          { platform: "youtube", destination_url: "https://youtube.com/@test", label: "YouTube" },
+          { platform: "email", destination_url: "contact@megahub.com", label: "Email Us" },
+          { platform: "website", destination_url: "https://megahub.com", label: "Our Website" },
+          { platform: "other", destination_url: "https://extra.megahub.com", label: "More Info" },
+        ],
+      },
+      { business_name: "Ten Platform Mega Hub", qr_type: "all_in_one" }
+    );
+    expect(created.success).toBe(true);
+    if (!created.success) return;
+
+    const token = created.card.public_token;
+    const resHtml = await worker.fetch(new Request(`http://localhost:8787/r/${token}`), testEnv, {
+      waitUntil: () => {},
+      passThroughOnException: () => {},
+    } as any);
+
+    expect(resHtml.status).toBe(200);
+    const htmlText = await resHtml.text();
+
+    // Verify all 10 platform links are rendered
+    expect(htmlText).toContain('href="https://g.page/r/test"');
+    expect(htmlText).toContain('href="https://instagram.com/test"');
+    expect(htmlText).toContain('href="https://wa.me/1234567890"');
+    expect(htmlText).toContain('href="https://github.com/test"');
+    expect(htmlText).toContain('href="https://linkedin.com/in/test"');
+    expect(htmlText).toContain('href="https://facebook.com/test"');
+    expect(htmlText).toContain('href="https://youtube.com/@test"');
+    expect(htmlText).not.toContain('href="mailto:contact@megahub.com"');
+    expect(htmlText).toContain('data-email="contact@megahub.com"');
+    expect(htmlText).toContain("Copy Email");
+    expect(htmlText).toContain('href="https://megahub.com"');
+    expect(htmlText).toContain('href="https://extra.megahub.com"');
+
+    // Verify strict prohibition of target="_blank" and target= on all links
+    expect(htmlText).not.toContain('target="_blank"');
+    expect(htmlText).not.toContain("target=");
+  });
+
+  describe("Phase 1C.2.5: All-in-One Single-Link Auto-Redirect & Destination Count Invariants", () => {
+    it("1. All-in-One with one enabled Instagram link directly redirects (HTTP 302)", async () => {
+      const url = "https://instagram.com/single_aio_insta";
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "AIO Single Insta",
+          qr_type: "all_in_one",
+          links: [{ platform: "instagram", destination_url: url, label: "Instagram", is_enabled: true }],
+        },
+        { business_name: "AIO Single Insta", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(302);
+      expect(res.headers.get("Location")).toBe(url);
+      expect(res.headers.get("Cache-Control")).toContain("no-store");
+    });
+
+    it("2. All-in-One with one enabled WhatsApp link directly redirects (HTTP 302)", async () => {
+      const url = "https://wa.me/919876500000";
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "AIO Single WhatsApp",
+          qr_type: "all_in_one",
+          links: [{ platform: "whatsapp", destination_url: url, label: "WhatsApp", is_enabled: true }],
+        },
+        { business_name: "AIO Single WhatsApp", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(302);
+      expect(res.headers.get("Location")).toBe(url);
+    });
+
+    it("3. All-in-One with one enabled Google Review link directly redirects (HTTP 302)", async () => {
+      const url = "https://g.page/r/single_aio_review";
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "AIO Single Google Review",
+          qr_type: "all_in_one",
+          links: [{ platform: "google_reviews", destination_url: url, label: "Review Us", is_enabled: true }],
+        },
+        { business_name: "AIO Single Google Review", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(302);
+      expect(res.headers.get("Location")).toBe(url);
+    });
+
+    it("4. All-in-One with two enabled links displays destination selection page (HTTP 200)", async () => {
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "AIO Duo Hub",
+          qr_type: "all_in_one",
+          links: [
+            { platform: "instagram", destination_url: "https://instagram.com/duo", label: "Instagram", is_enabled: true },
+            { platform: "whatsapp", destination_url: "https://wa.me/919999911111", label: "WhatsApp", is_enabled: true },
+          ],
+        },
+        { business_name: "AIO Duo Hub", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Location")).toBeNull();
+      const html = await res.text();
+      expect(html).toContain("AIO Duo Hub");
+      expect(html).toContain("https://instagram.com/duo");
+      expect(html).toContain("https://wa.me/919999911111");
+    });
+
+    it("5. All-in-One with three enabled links displays destination selection page (HTTP 200)", async () => {
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "AIO Trio Hub",
+          qr_type: "all_in_one",
+          links: [
+            { platform: "website", destination_url: "https://triohub.com", label: "Website", is_enabled: true },
+            { platform: "github", destination_url: "https://github.com/triohub", label: "GitHub", is_enabled: true },
+            { platform: "linkedin", destination_url: "https://linkedin.com/company/triohub", label: "LinkedIn", is_enabled: true },
+          ],
+        },
+        { business_name: "AIO Trio Hub", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Location")).toBeNull();
+      const html = await res.text();
+      expect(html).toContain("https://triohub.com");
+      expect(html).toContain("https://github.com/triohub");
+      expect(html).toContain("https://linkedin.com/company/triohub");
+    });
+
+    it("6. All-in-One with one enabled and one disabled link directly redirects to enabled link (HTTP 302)", async () => {
+      const activeUrl = "https://instagram.com/active_only";
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "AIO One Active One Disabled",
+          qr_type: "all_in_one",
+          links: [
+            { platform: "instagram", destination_url: activeUrl, label: "Instagram", is_enabled: true },
+            { platform: "whatsapp", destination_url: "https://wa.me/918888888888", label: "WhatsApp", is_enabled: false },
+          ],
+        },
+        { business_name: "AIO One Active One Disabled", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(302);
+      expect(res.headers.get("Location")).toBe(activeUrl);
+    });
+
+    it("7. All-in-One with all links disabled returns unconfigured/unavailable state (HTTP 404)", async () => {
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "AIO All Links Disabled",
+          qr_type: "all_in_one",
+          links: [
+            { platform: "instagram", destination_url: "https://instagram.com/dis1", label: "Instagram", is_enabled: false },
+            { platform: "whatsapp", destination_url: "https://wa.me/917777777777", label: "WhatsApp", is_enabled: false },
+          ],
+        },
+        { business_name: "AIO All Links Disabled", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(404);
+      expect(res.headers.get("Location")).toBeNull();
+      const html = await res.text();
+      expect(html).toContain("Destinations are not currently available");
+    });
+
+    it("8. Existing dedicated Instagram card preserves direct redirect (HTTP 302)", async () => {
+      const url = "https://instagram.com/dedicated_insta";
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Dedicated Insta",
+          qr_type: "instagram",
+          links: [{ platform: "instagram", destination_url: url, label: "Instagram", is_enabled: true }],
+        },
+        { business_name: "Dedicated Insta", qr_type: "instagram" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(302);
+      expect(res.headers.get("Location")).toBe(url);
+    });
+
+    it("9. Existing dedicated Google Review card preserves direct redirect (HTTP 302)", async () => {
+      const url = "https://g.page/r/dedicated_google";
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Dedicated Google",
+          qr_type: "google_review",
+          links: [{ platform: "google_reviews", destination_url: url, label: "Google", is_enabled: true }],
+        },
+        { business_name: "Dedicated Google", qr_type: "google_review" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(302);
+      expect(res.headers.get("Location")).toBe(url);
+    });
+
+    it("10. Existing dedicated WhatsApp card preserves direct redirect (HTTP 302)", async () => {
+      const url = "https://wa.me/919998887776";
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Dedicated WhatsApp",
+          qr_type: "whatsapp",
+          links: [{ platform: "whatsapp", destination_url: url, label: "WhatsApp", is_enabled: true }],
+        },
+        { business_name: "Dedicated WhatsApp", qr_type: "whatsapp" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(302);
+      expect(res.headers.get("Location")).toBe(url);
+    });
+
+    it("11. Archived/inactive All-in-One cards remain unavailable (HTTP 404)", async () => {
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Archived AIO",
+          qr_type: "all_in_one",
+          links: [{ platform: "website", destination_url: "https://archived-aio.com", label: "Web", is_enabled: true }],
+        },
+        { business_name: "Archived AIO", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      // Update card status to inactive in database
+      await testEnv.DB.prepare("UPDATE cards SET status = 'inactive' WHERE card_number = ?")
+        .bind(created.card.card_number)
+        .run();
+
+      const resInactive = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+      expect(resInactive.status).toBe(404);
+      expect(resInactive.headers.get("Location")).toBeNull();
+      const inactiveHtml = await resInactive.text();
+      expect(inactiveHtml).toContain("This card is currently unavailable");
+
+      // Update card status to archived in database
+      await testEnv.DB.prepare("UPDATE cards SET status = 'archived' WHERE card_number = ?")
+        .bind(created.card.card_number)
+        .run();
+
+      const resArchived = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+      expect(resArchived.status).toBe(404);
+      expect(resArchived.headers.get("Location")).toBeNull();
+      const archivedHtml = await resArchived.text();
+      expect(archivedHtml).toContain("This card is currently unavailable");
+    });
+
+    it("12. Public customer API /api/public/cards/:token does not expose internal IDs or AI fields", async () => {
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Customer API AIO",
+          qr_type: "all_in_one",
+          links: [{ platform: "email", destination_url: "hello@customer.com", label: "Email", is_enabled: true }],
+        },
+        { business_name: "Customer API AIO", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const resApi = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${created.card.public_token}`),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(resApi.status).toBe(200);
+      const json = (await resApi.json()) as any;
+      expect(json.success).toBe(true);
+      expect(json.data.business_name).toBe("Customer API AIO");
+      expect(json.data.status).toBe("active");
+      expect(json.data.qr_type).toBe("all_in_one");
+      expect(json.data.links[0].destination_url).toBe("mailto:hello@customer.com");
+
+      // Verify strict data privacy
+      expect(json.data.card_number).toBeUndefined();
+      expect(json.data.public_token).toBeUndefined();
+      expect(json.data.created_by).toBeUndefined();
+      expect(json.data.ai_review_enabled).toBeUndefined();
+      expect(json.data.business_category).toBeUndefined();
+    });
+  });
+
+  describe("Phase 1C.2.8: Email Display + Copy & Platform Invariants", () => {
+    function extractInlineScript(html: string): string {
+      const match = html.match(/<script>([\s\S]*?)<\/script>/);
+      return match ? match[1] : "";
+    }
+
+    function createMockDom(email: string) {
+      const attrs: Record<string, string> = { "data-email": email };
+      let clickHandler: ((event: any) => void) | null = null;
+      const btn = {
+        textContent: "Copy Email",
+        _copyTimer: undefined as any,
+        getAttribute(name: string) {
+          return attrs[name] ?? null;
+        },
+        setAttribute(name: string, val: string) {
+          attrs[name] = val;
+        },
+        removeAttribute(name: string) {
+          delete attrs[name];
+        },
+        addEventListener(type: string, fn: (event: any) => void) {
+          if (type === "click") clickHandler = fn;
+        },
+      };
+      const feedbackEl = {
+        textContent: "",
+        className: "copy-feedback",
+      };
+      const appendedNodes: any[] = [];
+      const mockTextarea = {
+        value: "",
+        style: {} as Record<string, string>,
+        parentNode: null as any,
+        setAttribute() {},
+        focus() {},
+        select() {},
+        setSelectionRange() {},
+      };
+      let execCommandResult = false;
+      const mockDocument = {
+        body: {
+          appendChild(node: any) {
+            node.parentNode = mockDocument.body;
+            appendedNodes.push(node);
+          },
+          removeChild(node: any) {
+            node.parentNode = null;
+          },
+        },
+        createElement(tag: string) {
+          if (tag === "textarea") return mockTextarea;
+          return {};
+        },
+        execCommand(cmd: string) {
+          return cmd === "copy" ? execCommandResult : false;
+        },
+        getElementById(id: string) {
+          return id === "copy-feedback" ? feedbackEl : null;
+        },
+        querySelectorAll(selector: string) {
+          return selector === ".copy-email-btn" ? [btn] : [];
+        },
+      };
+
+      return {
+        btn,
+        feedbackEl,
+        mockTextarea,
+        mockDocument,
+        setExecCommandResult(val: boolean) {
+          execCommandResult = val;
+        },
+        async triggerClick() {
+          let prevented = false;
+          let stopped = false;
+          const event = {
+            preventDefault() {
+              prevented = true;
+            },
+            stopPropagation() {
+              stopped = true;
+            },
+          };
+          expect(clickHandler).not.toBeNull();
+          clickHandler!.call(btn, event);
+          await new Promise((r) => setTimeout(r, 10));
+          return { prevented, stopped };
+        },
+      };
+    }
+
+    it("1. Single email destination returns HTTP 200 HTML page displaying the email address", async () => {
+      const email = "Support@TechCorp.COM";
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "TechCorp Global",
+          qr_type: "all_in_one",
+          links: [{ platform: "email", destination_url: email, label: "Customer Support", is_enabled: true }],
+        },
+        { business_name: "TechCorp Global", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Content-Type")).toContain("text/html");
+      expect(res.headers.get("Location")).toBeNull();
+      expect(res.headers.get("Cache-Control")).toContain("no-cache");
+
+      const html = await res.text();
+      expect(html).toContain("TechCorp Global");
+      expect(html).toContain("Customer Support");
+      // Local-part case preserved, domain normalized, no mailto: prefix in display
+      expect(html).toContain("Support@techcorp.com");
+      expect(html).not.toContain("mailto:Support@techcorp.com");
+    });
+
+    it("2. Single email page contains a working Copy Email button control", async () => {
+      const email = "contact@apexstudio.com";
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Apex Studio",
+          qr_type: "all_in_one",
+          links: [{ platform: "email", destination_url: email, label: "Email Us", is_enabled: true }],
+        },
+        { business_name: "Apex Studio", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+      const html = await res.text();
+
+      expect(html).toContain('<button type="button" class="copy-email-btn"');
+      expect(html).toContain('data-email="contact@apexstudio.com"');
+      expect(html).toContain('aria-label="Copy email address contact@apexstudio.com"');
+      expect(html).toContain(">Copy Email</button>");
+      expect(html).toContain('role="status" aria-live="polite"');
+    });
+
+    it("3. Single email page does not attempt automatic mailto: navigation or return HTTP 302", async () => {
+      const email = "hello@safenav.com";
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "SafeNav Inc",
+          qr_type: "all_in_one",
+          links: [{ platform: "email", destination_url: email, label: "Inquiries", is_enabled: true }],
+        },
+        { business_name: "SafeNav Inc", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Location")).toBeNull();
+
+      const html = await res.text();
+      expect(html).not.toContain("mailto:");
+      expect(html).not.toContain("window.location.href");
+      expect(html).not.toContain("Open email app");
+      expect(html).not.toContain("If your email app didn't open automatically");
+      expect(html).not.toContain("<iframe");
+      expect(html).not.toContain("window.open");
+    });
+
+    it("4. Multiple destinations display the email address with a copy control and preserve other links", async () => {
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Dual Hub",
+          qr_type: "all_in_one",
+          links: [
+            { platform: "email", destination_url: "office@dualhub.com", label: "Email Office", is_enabled: true },
+            { platform: "website", destination_url: "https://dualhub.com", label: "Official Site", is_enabled: true },
+          ],
+        },
+        { business_name: "Dual Hub", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Content-Type")).toContain("text/html");
+      const html = await res.text();
+      expect(html).toContain("Dual Hub");
+      expect(html).toContain("Select a destination below to connect");
+      expect(html).toContain("Email Office");
+      expect(html).toContain("office@dualhub.com");
+      expect(html).toContain('data-email="office@dualhub.com"');
+      expect(html).toContain(">Copy Email</button>");
+      expect(html).not.toContain('href="mailto:');
+      expect(html).toContain('<a href="https://dualhub.com" class="link-card">');
+    });
+
+    it("5. Copy button uses navigator.clipboard.writeText, prevents event propagation, and shows Copied! only on success", async () => {
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Clipboard Success Hub",
+          qr_type: "all_in_one",
+          links: [
+            { platform: "email", destination_url: "team@cliphub.com", label: "Team Email", is_enabled: true },
+            { platform: "github", destination_url: "https://github.com/cliphub", label: "GitHub", is_enabled: true },
+          ],
+        },
+        { business_name: "Clipboard Success Hub", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+      const html = await res.text();
+      const script = extractInlineScript(html);
+      expect(script.length).toBeGreaterThan(0);
+
+      const dom = createMockDom("team@cliphub.com");
+      let copiedText = "";
+      const mockNavigator = {
+        clipboard: {
+          writeText: async (text: string) => {
+            copiedText = text;
+          },
+        },
+      };
+
+      const runScript = new Function("document", "navigator", script);
+      runScript(dom.mockDocument, mockNavigator);
+
+      const { prevented, stopped } = await dom.triggerClick();
+      expect(prevented).toBe(true);
+      expect(stopped).toBe(true);
+      expect(copiedText).toBe("team@cliphub.com");
+      expect(dom.btn.textContent).toBe("Copied!");
+      expect(dom.btn.getAttribute("data-copy-state")).toBe("copied");
+      expect(dom.feedbackEl.textContent).toContain("team@cliphub.com");
+    });
+
+    it("6. Clipboard API rejection falls back to execCommand('copy') and handles total clipboard failure gracefully", async () => {
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Fallback Test",
+          qr_type: "all_in_one",
+          links: [{ platform: "email", destination_url: "fallback@example.com", label: "Email", is_enabled: true }],
+        },
+        { business_name: "Fallback Test", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+      const html = await res.text();
+      const script = extractInlineScript(html);
+
+      // Case A: navigator.clipboard rejects, execCommand succeeds
+      const domFallbackOk = createMockDom("fallback@example.com");
+      domFallbackOk.setExecCommandResult(true);
+      const rejectingNavigator = {
+        clipboard: {
+          writeText: async () => {
+            throw new Error("Permission denied");
+          },
+        },
+      };
+      new Function("document", "navigator", script)(domFallbackOk.mockDocument, rejectingNavigator);
+      await domFallbackOk.triggerClick();
+      expect(domFallbackOk.mockTextarea.value).toBe("fallback@example.com");
+      expect(domFallbackOk.btn.textContent).toBe("Copied!");
+
+      // Case B: Both Clipboard API and execCommand fail — must NOT falsely show "Copied!"
+      const domBothFail = createMockDom("fallback@example.com");
+      domBothFail.setExecCommandResult(false);
+      new Function("document", "navigator", script)(domBothFail.mockDocument, {});
+      await domBothFail.triggerClick();
+      expect(domBothFail.btn.textContent).toBe("Copy failed");
+      expect(domBothFail.btn.textContent).not.toBe("Copied!");
+      expect(domBothFail.btn.getAttribute("data-copy-state")).toBe("error");
+      expect(domBothFail.feedbackEl.textContent).toContain("fallback@example.com");
+
+      // Verify email address remains visible and selectable in HTML
+      expect(html).toContain("user-select: all");
+      expect(html).toContain('id="email-address-display">fallback@example.com</div>');
+    });
+
+    it("7. Invalid email destination is rejected by validation", async () => {
+      const invalidEmails = [
+        "not-an-email",
+        "missingatsign.com",
+        "@nodomain.com",
+        "user@",
+        "user@domain",
+        "user@domain.c",
+        "user@.com",
+        "user@domain..com",
+        "user@-domain.com",
+        "user@domain-.com",
+        "mailto:not-an-email",
+        "mailto:user@domain.com?subject=hack",
+        "mailto:user@domain.com#fragment",
+        "user@domain.com\r\nBcc:injected@evil.com",
+        "user@domain.com?subject=hack",
+        "user@domain.com#fragment",
+      ];
+
+      for (const bad of invalidEmails) {
+        expect(isValidDestinationUrl(bad)).toBe(false);
+
+        const res = await createCard(
+          testEnv,
+          mainAdminId,
+          {
+            business_name: "Invalid Email Test",
+            qr_type: "all_in_one",
+            links: [{ platform: "email", destination_url: bad, label: "Bad Link", is_enabled: true }],
+          },
+          { business_name: "Invalid Email Test", qr_type: "all_in_one" }
+        );
+        expect(res.success).toBe(false);
+      }
+    });
+
+    it("8. Malicious HTML attributes cannot be injected through email destination values", async () => {
+      const injectionAttempt = 'victim@example.com" onmouseover="alert(1)" x="';
+      expect(isValidDestinationUrl(injectionAttempt)).toBe(false);
+      expect(sanitizeHref(injectionAttempt)).toBe("#");
+
+      // Verify renderSingleEmailHtmlPage escapes even if somehow fed a raw payload
+      const rendered = renderSingleEmailHtmlPage({
+        businessName: '<script>alert("xss")</script>',
+        emailDestination: 'mailto:safe@example.com',
+        label: '<img src=x onerror=alert(1)>',
+      });
+
+      expect(rendered).not.toContain('<script>alert("xss")</script>');
+      expect(rendered).toContain('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;');
+      expect(rendered).not.toContain('<img src=x onerror=alert(1)>');
+      expect(rendered).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    });
+
+    it("9. Instagram direct redirect remains functional (HTTP 302)", async () => {
+      const url = "https://instagram.com/mycafedirect";
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Cafe Direct IG",
+          qr_type: "instagram",
+          links: [{ platform: "instagram", destination_url: url, label: "Instagram", is_enabled: true }],
+        },
+        { business_name: "Cafe Direct IG", qr_type: "instagram" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(302);
+      expect(res.headers.get("Location")).toBe(url);
+    });
+
+    it("10. WhatsApp direct redirect remains functional (HTTP 302)", async () => {
+      const url = "https://wa.me/919999988888";
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Cafe Direct WA",
+          qr_type: "whatsapp",
+          links: [{ platform: "whatsapp", destination_url: url, label: "WhatsApp", is_enabled: true }],
+        },
+        { business_name: "Cafe Direct WA", qr_type: "whatsapp" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(302);
+      expect(res.headers.get("Location")).toBe(url);
+    });
+
+    it("11. Google Review direct redirect remains functional (HTTP 302)", async () => {
+      const url = "https://g.page/r/cafereviewdirect";
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Cafe Direct Review",
+          qr_type: "google_review",
+          links: [{ platform: "google_reviews", destination_url: url, label: "Google Review", is_enabled: true }],
+        },
+        { business_name: "Cafe Direct Review", qr_type: "google_review" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(302);
+      expect(res.headers.get("Location")).toBe(url);
+    });
+
+    it("12. All-In-One with one non-email destination still redirects directly (HTTP 302)", async () => {
+      const url = "https://github.com/myteam";
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "AIO Single GitHub",
+          qr_type: "all_in_one",
+          links: [{ platform: "github", destination_url: url, label: "GitHub", is_enabled: true }],
+        },
+        { business_name: "AIO Single GitHub", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(302);
+      expect(res.headers.get("Location")).toBe(url);
+    });
+
+    it("13. All-In-One with two or more enabled destinations still displays selection (HTTP 200)", async () => {
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "AIO Triple Non-Email",
+          qr_type: "all_in_one",
+          links: [
+            { platform: "github", destination_url: "https://github.com/org", label: "GitHub", is_enabled: true },
+            { platform: "linkedin", destination_url: "https://linkedin.com/in/org", label: "LinkedIn", is_enabled: true },
+            { platform: "website", destination_url: "https://myorg.com", label: "Website", is_enabled: true },
+          ],
+        },
+        { business_name: "AIO Triple Non-Email", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Content-Type")).toContain("text/html");
+      const html = await res.text();
+      expect(html).toContain("AIO Triple Non-Email");
+      expect(html).toContain("https://github.com/org");
+      expect(html).toContain("https://linkedin.com/in/org");
+      expect(html).toContain("https://myorg.com");
+    });
+
+    it("14. All disabled destinations still produce unavailable state (HTTP 404)", async () => {
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "All Disabled Email AIO",
+          qr_type: "all_in_one",
+          links: [{ platform: "email", destination_url: "disabled@aio.com", label: "Email", is_enabled: false }],
+        },
+        { business_name: "All Disabled Email AIO", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+
+      expect(res.status).toBe(404);
+      const html = await res.text();
+      expect(html).toContain("Destinations are not currently available");
+    });
   });
 });

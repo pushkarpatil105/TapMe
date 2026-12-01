@@ -441,6 +441,8 @@ export default {
 					configured_at: card.configured_at,
 					is_configured: card.is_configured,
 					total_scans: card.total_scans,
+					business_category: card.business_category,
+					ai_review_enabled: card.ai_review_enabled,
 					created_at: card.created_at,
 					updated_at: card.updated_at,
 					links: card.links || [],

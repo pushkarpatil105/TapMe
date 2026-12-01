@@ -12,6 +12,19 @@ export type LinkPlatform =
   | "google_reviews"
   | "instagram"
   | "whatsapp"
+  | "github"
+  | "linkedin"
+  | "facebook"
+  | "youtube"
+  | "email"
+  | "website"
+  | "other";
+
+export type BusinessCategory =
+  | "hotel"
+  | "restaurant"
+  | "cafe"
+  | "salon"
   | "other";
 
 export type QrType =
@@ -46,6 +59,8 @@ export interface Card {
   created_by: string;
   updated_by: string | null;
   total_scans: number;
+  business_category: BusinessCategory | null;
+  ai_review_enabled: boolean;
   links?: CardLink[];
 }
 
@@ -62,10 +77,14 @@ export interface CreateCardInput {
   location?: string | null;
   qr_type: QrType;
   links?: CreateLinkInput[];
+  business_category?: BusinessCategory | null | "";
+  ai_review_enabled?: boolean;
 }
 
 export interface UpdateCardInput {
   business_name?: string;
   location?: string | null;
   links?: CreateLinkInput[];
+  business_category?: BusinessCategory | null | "";
+  ai_review_enabled?: boolean;
 }

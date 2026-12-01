@@ -433,7 +433,7 @@ describe("Phase 5: Full End-to-End Integration & Reliability Suite", () => {
       expect(waRes.headers.get("Location")).toBe("https://wa.me/919999999999");
     });
 
-    it("renders destination selection page for All-in-One cards, even with exactly 1 enabled destination", async () => {
+    it("directly redirects HTTP 302 for All-in-One cards with exactly 1 enabled destination", async () => {
       const aioCard = ((await (await worker.fetch(
         new Request("http://localhost:8787/api/cards", {
           method: "POST",
@@ -448,7 +448,35 @@ describe("Phase 5: Full End-to-End Integration & Reliability Suite", () => {
         { waitUntil: () => {}, passThroughOnException: () => {} } as any
       )).json()) as any).data;
 
-      // Must return HTTP 200 with HTML selection interface, NOT HTTP 302 redirect
+      // Must return HTTP 302 redirect directly to the destination URL
+      const aioRes = await worker.fetch(
+        new Request(`http://localhost:8787/r/${aioCard.public_token}`, { redirect: "manual" }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      );
+      expect(aioRes.status).toBe(302);
+      expect(aioRes.headers.get("Location")).toBe("https://example.com/single");
+    });
+
+    it("renders destination selection page for All-in-One cards with multiple enabled destinations", async () => {
+      const aioCard = ((await (await worker.fetch(
+        new Request("http://localhost:8787/api/cards", {
+          method: "POST",
+          headers: authHeaders(mainAdminCookie),
+          body: JSON.stringify({
+            business_name: "All In One Multi Destination",
+            qr_type: "all_in_one",
+            links: [
+              { platform: "other", destination_url: "https://example.com/multi1", label: "Website", is_enabled: true },
+              { platform: "instagram", destination_url: "https://instagram.com/multi2", label: "Instagram", is_enabled: true },
+            ],
+          }),
+        }),
+        testEnv,
+        { waitUntil: () => {}, passThroughOnException: () => {} } as any
+      )).json()) as any).data;
+
+      // Must return HTTP 200 with HTML selection interface
       const aioRes = await worker.fetch(
         new Request(`http://localhost:8787/r/${aioCard.public_token}`, { redirect: "manual" }),
         testEnv,
@@ -456,9 +484,9 @@ describe("Phase 5: Full End-to-End Integration & Reliability Suite", () => {
       );
       expect(aioRes.status).toBe(200);
       const html = await aioRes.text();
-      expect(html).toContain("All In One Single Destination");
-      expect(html).toContain("Our Homepage");
-      expect(html).toContain("https://example.com/single");
+      expect(html).toContain("All In One Multi Destination");
+      expect(html).toContain("https://example.com/multi1");
+      expect(html).toContain("https://instagram.com/multi2");
       expect(aioRes.headers.get("Location")).toBeNull();
     });
 

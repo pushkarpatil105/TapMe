@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "eslint .",
-    "test": "node --test src/utils/qr-generator.test.js src/utils/pages-proxy.test.js src/utils/staff-management.test.js src/utils/card-workflow.test.js src/utils/qr-scanner.test.js src/utils/audit-workflow.test.js src/utils/system-management.test.js",
+    "test": "node --test src/utils/qr-generator.test.js src/utils/pages-proxy.test.js src/utils/staff-management.test.js src/utils/card-workflow.test.js src/utils/qr-scanner.test.js src/utils/audit-workflow.test.js src/utils/system-management.test.js src/utils/route-guard.test.js",
     "preview": "vite preview"
   },
   "dependencies": {
