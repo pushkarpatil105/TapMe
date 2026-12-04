@@ -28,7 +28,6 @@ let staffAdminId: string;
 let staffAdminId2: string;
 let mainAdminCookie: string;
 let staffCookie: string;
-let staffCookie2: string;
 
 const ctx = {
 	waitUntil: () => {},
@@ -70,8 +69,7 @@ beforeEach(async () => {
 	const staffSession = await createSession(testEnv, staffAdminId);
 	staffCookie = createSessionCookie(testEnv, staffSession.token);
 
-	const staffSession2 = await createSession(testEnv, staffAdminId2);
-	staffCookie2 = createSessionCookie(testEnv, staffSession2.token);
+	await createSession(testEnv, staffAdminId2);
 });
 
 afterEach(async () => {

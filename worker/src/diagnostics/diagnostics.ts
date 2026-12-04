@@ -109,7 +109,6 @@ export async function getSystemHealth(env: AppEnv): Promise<SystemHealthResponse
   }
 
   // 3. Database Aggregated Counts (if DB is operational)
-  let cardsCount = 0;
   let activeCards = 0;
   let unconfiguredCards = 0;
   let inactiveCards = 0;
@@ -139,7 +138,6 @@ export async function getSystemHealth(env: AppEnv): Promise<SystemHealthResponse
       }>();
 
       if (counts) {
-        cardsCount = counts.total_cards || 0;
         activeCards = counts.active_cards || 0;
         unconfiguredCards = counts.unconfigured_cards || 0;
         inactiveCards = counts.inactive_cards || 0;

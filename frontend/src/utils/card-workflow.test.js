@@ -7,6 +7,7 @@ import {
   PLATFORM_OPTIONS,
   BUSINESS_CATEGORIES,
   BUSINESS_CATEGORY_OPTIONS,
+  hasEnabledGoogleReviewLink,
   normalizeAndValidateEmailDestination,
   isValidDestinationUrl,
   validateLinksForCard,
@@ -924,25 +925,25 @@ describe('TapMe Phase 2B.1 — Card Workflow & Preprinted QR Frontend Test Suite
       })
       assert.match(missingCategoryErr, /business category is required/i)
 
-      // Invalid: non-google_review card with AI review enabled
+      // Invalid: non-google_review/all_in_one card with AI review enabled
       const invalidQrErr = validateCreateCardForm({
-        businessName: 'Multi Store',
-        qrType: 'all_in_one',
+        businessName: 'Insta Store',
+        qrType: 'instagram',
         links: [],
         aiReviewEnabled: true,
         businessCategory: 'restaurant',
       })
-      assert.match(invalidQrErr, /AI Review Assistant is only available for Google Review cards/i)
+      assert.match(invalidQrErr, /AI Review Assistant is only available for Google Review or All-in-One cards/i)
 
-      // Invalid: non-google_review card with business category
+      // Invalid: non-google_review/all_in_one card with business category
       const invalidCategoryOnMulti = validateCreateCardForm({
-        businessName: 'Multi Store',
-        qrType: 'all_in_one',
+        businessName: 'Insta Store',
+        qrType: 'instagram',
         links: [],
         aiReviewEnabled: false,
         businessCategory: 'restaurant',
       })
-      assert.match(invalidCategoryOnMulti, /Business category is only applicable for Google Review cards/i)
+      assert.match(invalidCategoryOnMulti, /Business category is only applicable for Google Review or All-in-One cards/i)
 
       // Edit payload preserves or updates AI review config
       const editPayload = formatEditCardPayload({
@@ -1238,6 +1239,95 @@ describe('TapMe Phase 2B.1 — Card Workflow & Preprinted QR Frontend Test Suite
       })
       assert.strictEqual('ai_review_enabled' in instaEditPayload, false)
       assert.strictEqual('business_category' in instaEditPayload, false)
+    })
+
+    it('11. Phase 2.7: validates and formats All-in-One AI Review configurations', () => {
+      const googleAndInsta = [
+        { platform: 'google_reviews', destination_url: 'https://g.page/r/multi', label: 'Google', is_enabled: true },
+        { platform: 'instagram', destination_url: 'https://instagram.com/multi', label: 'Insta', is_enabled: true },
+      ]
+
+      assert.strictEqual(hasEnabledGoogleReviewLink(googleAndInsta), true)
+      assert.strictEqual(
+        hasEnabledGoogleReviewLink([
+          { platform: 'google_reviews', destination_url: 'https://g.page/r/multi', is_enabled: false },
+        ]),
+        false
+      )
+
+      // Valid All-in-One with AI disabled
+      assert.strictEqual(
+        validateCreateCardForm({
+          businessName: 'Multi Cafe',
+          location: '',
+          qrType: 'all_in_one',
+          links: googleAndInsta,
+          aiReviewEnabled: false,
+          businessCategory: null,
+        }),
+        null
+      )
+
+      // Valid All-in-One with AI enabled + category
+      assert.strictEqual(
+        validateCreateCardForm({
+          businessName: 'Multi Cafe',
+          location: '',
+          qrType: 'all_in_one',
+          links: googleAndInsta,
+          aiReviewEnabled: true,
+          businessCategory: 'cafe',
+        }),
+        null
+      )
+
+      // Rejects All-in-One with AI enabled when Google Reviews is missing or disabled
+      const missingGoogleErr = validateCreateCardForm({
+        businessName: 'Multi Cafe',
+        location: '',
+        qrType: 'all_in_one',
+        links: [{ platform: 'instagram', destination_url: 'https://instagram.com/multi', is_enabled: true }],
+        aiReviewEnabled: true,
+        businessCategory: 'cafe',
+      })
+      assert.match(missingGoogleErr, /requires an enabled Google Reviews destination/i)
+
+      // Rejects All-in-One edit when Google Reviews is removed/disabled while AI Review stays enabled
+      const editDisabledGoogleErr = validateEditCardForm({
+        businessName: 'Multi Cafe',
+        location: '',
+        qrType: 'all_in_one',
+        links: [{ platform: 'google_reviews', destination_url: 'https://g.page/r/multi', is_enabled: false }],
+        isMainAdmin: true,
+        isConfigured: true,
+        aiReviewEnabled: true,
+        businessCategory: 'cafe',
+      })
+      assert.match(editDisabledGoogleErr, /requires an enabled Google Reviews destination/i)
+
+      // Formats All-in-One create payload with AI fields when Google Reviews is enabled
+      const createPayload = formatCreateCardPayload({
+        businessName: 'Multi Cafe',
+        location: 'Main St',
+        qrType: 'all_in_one',
+        links: googleAndInsta,
+        aiReviewEnabled: true,
+        businessCategory: 'cafe',
+      })
+      assert.strictEqual(createPayload.ai_review_enabled, true)
+      assert.strictEqual(createPayload.business_category, 'cafe')
+
+      // Formats All-in-One edit payload with AI fields
+      const editPayload = formatEditCardPayload({
+        businessName: 'Multi Cafe',
+        location: 'Main St',
+        links: googleAndInsta,
+        qrType: 'all_in_one',
+        aiReviewEnabled: false,
+        businessCategory: 'cafe',
+      })
+      assert.strictEqual(editPayload.ai_review_enabled, false)
+      assert.strictEqual(editPayload.business_category, 'cafe')
     })
   })
 })

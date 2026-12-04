@@ -4,7 +4,6 @@ import type {
   Card,
   CardLink,
   CreateCardInput,
-  CreateLinkInput,
   LinkPlatform,
   QrType,
   UpdateCardInput,
@@ -502,6 +501,50 @@ function mapLinkRow(row: RawLinkRow): CardLink {
   };
 }
 
+function validateAiReviewConfigForCard(
+  qrType: QrType,
+  aiReviewEnabled: boolean,
+  businessCategory: BusinessCategory | null,
+  effectiveLinks: Array<{ platform: string; is_enabled: boolean | number }>
+): { valid: true } | { valid: false; error: string } {
+  if (qrType !== "google_review" && qrType !== "all_in_one") {
+    if (aiReviewEnabled) {
+      return {
+        valid: false,
+        error: "AI Review can only be enabled for google_review or all_in_one cards.",
+      };
+    }
+    if (businessCategory !== null) {
+      return {
+        valid: false,
+        error: "business_category can only be set for google_review or all_in_one cards.",
+      };
+    }
+    return { valid: true };
+  }
+
+  if (aiReviewEnabled && !businessCategory) {
+    return {
+      valid: false,
+      error: "business_category is required when AI Review is enabled.",
+    };
+  }
+
+  if (qrType === "all_in_one" && aiReviewEnabled) {
+    const hasEnabledGoogleLink = effectiveLinks.some(
+      (link) => link.platform === "google_reviews" && Boolean(link.is_enabled)
+    );
+    if (!hasEnabledGoogleLink) {
+      return {
+        valid: false,
+        error: "AI Review on All-in-One cards requires an enabled Google Reviews destination.",
+      };
+    }
+  }
+
+  return { valid: true };
+}
+
 export async function createCard(
   env: AppEnv,
   adminId: string,
@@ -587,31 +630,6 @@ export async function createCard(
     }
   }
 
-  if (qr_type !== "google_review") {
-    if (finalAiReviewEnabled) {
-      return {
-        success: false,
-        error: "AI Review can only be enabled for google_review cards.",
-        status: 400,
-      };
-    }
-    if (finalBusinessCategory !== null) {
-      return {
-        success: false,
-        error: "business_category can only be set for google_review cards.",
-        status: 400,
-      };
-    }
-  } else {
-    if (finalAiReviewEnabled && !finalBusinessCategory) {
-      return {
-        success: false,
-        error: "business_category is required when AI Review is enabled.",
-        status: 400,
-      };
-    }
-  }
-
   let cleanLocation: string | null = null;
   if (location !== undefined && location !== null) {
     if (typeof location !== "string" || location.trim().length > 200) {
@@ -637,6 +655,20 @@ export async function createCard(
   const qrValidation = validateLinksForQrType(qr_type as QrType, validatedLinks);
   if (!qrValidation.valid) {
     return { success: false, error: qrValidation.error, status: 400 };
+  }
+
+  const aiValidation = validateAiReviewConfigForCard(
+    qr_type as QrType,
+    finalAiReviewEnabled,
+    finalBusinessCategory,
+    validatedLinks
+  );
+  if (!aiValidation.valid) {
+    return {
+      success: false,
+      error: aiValidation.error,
+      status: 400,
+    };
   }
 
   const publicToken = generatePublicToken();
@@ -1061,31 +1093,6 @@ export async function updateCard(
     }
   }
 
-  if (existingCard.qr_type !== "google_review") {
-    if (finalAiReviewEnabled) {
-      return {
-        success: false,
-        error: "AI Review can only be enabled for google_review cards.",
-        status: 400,
-      };
-    }
-    if (finalBusinessCategory !== null) {
-      return {
-        success: false,
-        error: "business_category can only be set for google_review cards.",
-        status: 400,
-      };
-    }
-  } else {
-    if (finalAiReviewEnabled && !finalBusinessCategory) {
-      return {
-        success: false,
-        error: "business_category is required when AI Review is enabled.",
-        status: 400,
-      };
-    }
-  }
-
   // Handle links update
   let validatedLinks: ValidatedLink[] | null = null;
   if (links !== undefined) {
@@ -1098,6 +1105,21 @@ export async function updateCard(
       return { success: false, error: qrValidation.error, status: 400 };
     }
     validatedLinks = linkValidation.links;
+  }
+
+  const effectiveLinks = validatedLinks !== null ? validatedLinks : existingCard.links || [];
+  const aiValidation = validateAiReviewConfigForCard(
+    existingCard.qr_type,
+    finalAiReviewEnabled,
+    finalBusinessCategory,
+    effectiveLinks
+  );
+  if (!aiValidation.valid) {
+    return {
+      success: false,
+      error: aiValidation.error,
+      status: 400,
+    };
   }
 
   // Staff configuration rule: Staff configuring an unconfigured card must provide destination links

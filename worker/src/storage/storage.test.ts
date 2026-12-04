@@ -1,16 +1,14 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect } from "vitest";
 import {
   getStorageOverview,
   previewAuditCleanup,
   executeAuditCleanup,
-  previewScanCleanup,
   executeScanCleanup,
   exportAuditLogsData,
   exportScanEventsData,
   sanitizeRecord,
 } from "./storage";
 import worker from "../index";
-import { createSession } from "../auth/session";
 
 describe("TapMe Phase 7 — Storage Management & Safe Retention Test Suite", () => {
   describe("1. Sensitive Data Sanitization", () => {

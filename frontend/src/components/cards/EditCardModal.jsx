@@ -3,6 +3,7 @@ import {
   QR_TYPE_CONFIG,
   PLATFORM_OPTIONS,
   BUSINESS_CATEGORY_OPTIONS,
+  hasEnabledGoogleReviewLink,
   validateEditCardForm,
   formatEditCardPayload,
 } from '../../utils/card-workflow'
@@ -10,6 +11,7 @@ import {
 export function EditCardModal({ card, onClose, onCardUpdated, isMainAdmin }) {
   const cardQrType = card?.qr_type || 'all_in_one'
   const isGoogleReview = cardQrType === 'google_review'
+  const supportsAiReview = isGoogleReview || cardQrType === 'all_in_one'
   const [businessName, setBusinessName] = useState(card?.business_name || '')
   const [location, setLocation] = useState(card?.location || '')
   const [links, setLinks] = useState(
@@ -21,10 +23,14 @@ export function EditCardModal({ card, onClose, onCardUpdated, isMainAdmin }) {
     })) || []
   )
   const [aiReviewEnabled, setAiReviewEnabled] = useState(
-    isGoogleReview ? Boolean(card?.ai_review_enabled) : false
+    supportsAiReview ? Boolean(card?.ai_review_enabled) : false
   )
   const [businessCategory, setBusinessCategory] = useState(
-    isGoogleReview ? (card?.business_category || 'restaurant') : null
+    isGoogleReview
+      ? (card?.business_category || 'restaurant')
+      : cardQrType === 'all_in_one'
+        ? (card?.business_category || null)
+        : null
   )
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [errorMessage, setErrorMessage] = useState('')
@@ -37,6 +43,10 @@ export function EditCardModal({ card, onClose, onCardUpdated, isMainAdmin }) {
   const availablePlatforms = PLATFORM_OPTIONS.filter((p) =>
     activeQrConfig.allowedPlatforms.includes(p.value)
   )
+  const hasGoogleReviewDest = hasEnabledGoogleReviewLink(links)
+  const showAiReviewConfig =
+    isGoogleReview ||
+    (cardQrType === 'all_in_one' && (hasGoogleReviewDest || aiReviewEnabled))
 
   const handleAddLink = () => {
     if (links.length >= activeQrConfig.maxLinks) {
@@ -82,8 +92,8 @@ export function EditCardModal({ card, onClose, onCardUpdated, isMainAdmin }) {
     if (isSubmitting) return
 
     setErrorMessage('')
-    const effectiveAiReviewEnabled = isGoogleReview ? aiReviewEnabled : false
-    const effectiveBusinessCategory = isGoogleReview
+    const effectiveAiReviewEnabled = supportsAiReview ? aiReviewEnabled : false
+    const effectiveBusinessCategory = supportsAiReview
       ? (effectiveAiReviewEnabled ? (businessCategory || 'restaurant') : (businessCategory || null))
       : null
 
@@ -105,14 +115,19 @@ export function EditCardModal({ card, onClose, onCardUpdated, isMainAdmin }) {
 
     setIsSubmitting(true)
 
+    const shouldIncludeAiFields =
+      isGoogleReview ||
+      (cardQrType === 'all_in_one' &&
+        (hasGoogleReviewDest || effectiveAiReviewEnabled || Boolean(card?.ai_review_enabled)))
+
     try {
       const payload = formatEditCardPayload({
         businessName,
         location,
         links,
         qrType: cardQrType,
-        aiReviewEnabled: isGoogleReview ? effectiveAiReviewEnabled : undefined,
-        businessCategory: isGoogleReview ? effectiveBusinessCategory : undefined,
+        aiReviewEnabled: shouldIncludeAiFields ? effectiveAiReviewEnabled : undefined,
+        businessCategory: shouldIncludeAiFields ? effectiveBusinessCategory : undefined,
       })
 
       const response = await fetch(`/api/cards/${card.card_number}`, {
@@ -249,8 +264,8 @@ export function EditCardModal({ card, onClose, onCardUpdated, isMainAdmin }) {
               />
             </div>
 
-            {/* Google Review AI Assistant Configuration (only for Google Review cards) */}
-            {cardQrType === 'google_review' && (
+            {/* Google Review AI Assistant Configuration (Google Review cards or All-in-One with Google Reviews) */}
+            {showAiReviewConfig && (
               <div className="form-group link-editor-card">
                 <label className="link-enabled-checkbox font-medium">
                   <input
@@ -270,6 +285,12 @@ export function EditCardModal({ card, onClose, onCardUpdated, isMainAdmin }) {
                 <span className="text-dim text-xs block">
                   Enable AI-assisted customer review suggestions tailored to your business.
                 </span>
+
+                {cardQrType === 'all_in_one' && aiReviewEnabled && !hasGoogleReviewDest && (
+                  <div className="alert-error mt-2 mb-0" role="alert">
+                    AI Review requires an enabled Google Reviews destination. Re-enable Google Reviews or disable AI Review before saving.
+                  </div>
+                )}
 
                 {aiReviewEnabled && (
                   <div className="form-group mt-2 mb-0">

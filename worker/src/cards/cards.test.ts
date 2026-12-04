@@ -3,7 +3,6 @@ import { env } from "cloudflare:workers";
 import type { AppEnv } from "../types";
 import {
   createCard,
-  listCards,
   getCardByIdOrToken,
   updateCard,
   generatePublicToken,
@@ -3388,7 +3387,7 @@ describe("Card Lifecycle Management & Filtering", () => {
         }
       });
 
-      it("rejects AI review assistant on non-google_review cards", async () => {
+      it("rejects AI review assistant on instagram/whatsapp cards and unlinked all_in_one cards", async () => {
         const nonGoogleTypes: Array<"all_in_one" | "instagram" | "whatsapp"> = ["all_in_one", "instagram", "whatsapp"];
         for (const qr_type of nonGoogleTypes) {
           const res = await createCard(
@@ -3406,7 +3405,11 @@ describe("Card Lifecycle Management & Filtering", () => {
           expect(res.success).toBe(false);
           if (!res.success) {
             expect(res.status).toBe(400);
-            expect(res.error).toMatch(/AI Review can only be enabled for google_review cards/i);
+            if (qr_type === "all_in_one") {
+              expect(res.error).toMatch(/requires an enabled Google Reviews destination/i);
+            } else {
+              expect(res.error).toMatch(/AI Review can only be enabled for google_review or all_in_one cards/i);
+            }
           }
         }
       });
@@ -3535,7 +3538,7 @@ describe("Card Lifecycle Management & Filtering", () => {
           expect(res.success).toBe(false);
           if (!res.success) {
             expect(res.status).toBe(400);
-            expect(res.error).toMatch(/AI Review can only be enabled for google_review cards/i);
+            expect(res.error).toMatch(/AI Review can only be enabled for google_review or all_in_one cards/i);
           }
         });
 
@@ -3555,7 +3558,7 @@ describe("Card Lifecycle Management & Filtering", () => {
           expect(res.success).toBe(false);
           if (!res.success) {
             expect(res.status).toBe(400);
-            expect(res.error).toMatch(/business_category can only be set for google_review cards/i);
+            expect(res.error).toMatch(/business_category can only be set for google_review or all_in_one cards/i);
           }
         });
 
@@ -3606,7 +3609,7 @@ describe("Card Lifecycle Management & Filtering", () => {
           expect(updateAiTrue.success).toBe(false);
           if (!updateAiTrue.success) {
             expect(updateAiTrue.status).toBe(400);
-            expect(updateAiTrue.error).toMatch(/AI Review can only be enabled for google_review cards/i);
+            expect(updateAiTrue.error).toMatch(/AI Review can only be enabled for google_review or all_in_one cards/i);
           }
 
           // Reject update with business_category: "salon"
@@ -3620,7 +3623,7 @@ describe("Card Lifecycle Management & Filtering", () => {
           expect(updateCategory.success).toBe(false);
           if (!updateCategory.success) {
             expect(updateCategory.status).toBe(400);
-            expect(updateCategory.error).toMatch(/business_category can only be set for google_review cards/i);
+            expect(updateCategory.error).toMatch(/business_category can only be set for google_review or all_in_one cards/i);
           }
 
           // Allow clean update without AI fields
@@ -3636,6 +3639,171 @@ describe("Card Lifecycle Management & Filtering", () => {
             expect(cleanUpdate.card.business_name).toBe("Updated Clean Insta");
             expect(cleanUpdate.card.ai_review_enabled).toBe(false);
             expect(cleanUpdate.card.business_category).toBeNull();
+          }
+        });
+      });
+
+      describe("5. Phase 2.7 — AI Review Support for All-in-One Cards", () => {
+        it("creates new All-in-One card with Google Reviews and AI disabled by default", async () => {
+          const res = await createCard(
+            testEnv,
+            mainAdminId,
+            {
+              business_name: "Normal Multi Hub",
+              qr_type: "all_in_one",
+              links: [
+                { platform: "google_reviews", destination_url: "https://g.page/r/normal-multi" },
+                { platform: "instagram", destination_url: "https://instagram.com/normalmulti" },
+              ],
+            },
+            { business_name: "Normal Multi Hub", qr_type: "all_in_one" }
+          );
+
+          expect(res.success).toBe(true);
+          if (res.success) {
+            expect(res.card.ai_review_enabled).toBe(false);
+            expect(res.card.business_category).toBeNull();
+          }
+        });
+
+        it("creates new All-in-One card with Google Reviews and AI enabled + valid category", async () => {
+          const res = await createCard(
+            testEnv,
+            mainAdminId,
+            {
+              business_name: "AI Multi Cafe",
+              qr_type: "all_in_one",
+              ai_review_enabled: true,
+              business_category: "cafe",
+              links: [
+                { platform: "instagram", destination_url: "https://instagram.com/aimulticafe" },
+                { platform: "google_reviews", destination_url: "https://g.page/r/aimulticafe" },
+              ],
+            },
+            { business_name: "AI Multi Cafe", qr_type: "all_in_one", ai_review_enabled: true, business_category: "cafe" }
+          );
+
+          expect(res.success).toBe(true);
+          if (res.success) {
+            expect(res.card.ai_review_enabled).toBe(true);
+            expect(res.card.business_category).toBe("cafe");
+          }
+        });
+
+        it("rejects All-in-One AI Review when category is missing or invalid, or Google Reviews is missing/disabled", async () => {
+          const missingCat = await createCard(
+            testEnv,
+            mainAdminId,
+            {
+              business_name: "No Cat Multi",
+              qr_type: "all_in_one",
+              ai_review_enabled: true,
+              links: [{ platform: "google_reviews", destination_url: "https://g.page/r/nocat" }],
+            },
+            { business_name: "No Cat Multi", qr_type: "all_in_one", ai_review_enabled: true }
+          );
+          expect(missingCat.success).toBe(false);
+          if (!missingCat.success) expect(missingCat.status).toBe(400);
+
+          const invalidCat = await createCard(
+            testEnv,
+            mainAdminId,
+            {
+              business_name: "Bad Cat Multi",
+              qr_type: "all_in_one",
+              ai_review_enabled: true,
+              business_category: "bakery" as any,
+              links: [{ platform: "google_reviews", destination_url: "https://g.page/r/badcat" }],
+            },
+            { business_name: "Bad Cat Multi", qr_type: "all_in_one", ai_review_enabled: true, business_category: "bakery" }
+          );
+          expect(invalidCat.success).toBe(false);
+          if (!invalidCat.success) expect(invalidCat.status).toBe(400);
+
+          const disabledGoogle = await createCard(
+            testEnv,
+            mainAdminId,
+            {
+              business_name: "Disabled Google Multi",
+              qr_type: "all_in_one",
+              ai_review_enabled: true,
+              business_category: "restaurant",
+              links: [
+                { platform: "google_reviews", destination_url: "https://g.page/r/disabledgoogle", is_enabled: false },
+                { platform: "instagram", destination_url: "https://instagram.com/disabledgoogle", is_enabled: true },
+              ],
+            },
+            { business_name: "Disabled Google Multi", qr_type: "all_in_one", ai_review_enabled: true, business_category: "restaurant" }
+          );
+          expect(disabledGoogle.success).toBe(false);
+          if (!disabledGoogle.success) {
+            expect(disabledGoogle.status).toBe(400);
+            expect(disabledGoogle.error).toMatch(/requires an enabled Google Reviews destination/i);
+          }
+        });
+
+        it("upgrades an existing All-in-One card to AI-enabled, rejects removing Google Reviews while AI is enabled, and preserves public_token", async () => {
+          const created = await createCard(
+            testEnv,
+            mainAdminId,
+            {
+              business_name: "Upgradeable Multi",
+              qr_type: "all_in_one",
+              links: [
+                { platform: "instagram", destination_url: "https://instagram.com/upgradeable" },
+                { platform: "google_reviews", destination_url: "https://g.page/r/upgradeable" },
+              ],
+            },
+            { business_name: "Upgradeable Multi", qr_type: "all_in_one" }
+          );
+          expect(created.success).toBe(true);
+          if (!created.success) return;
+
+          const originalToken = created.card.public_token;
+
+          // Enable AI Review on existing card
+          const enabledRes = await updateCard(
+            testEnv,
+            created.card.card_number,
+            mainAdminId,
+            { ai_review_enabled: true, business_category: "hotel" },
+            { ai_review_enabled: true, business_category: "hotel" }
+          );
+          expect(enabledRes.success).toBe(true);
+          if (enabledRes.success) {
+            expect(enabledRes.card.ai_review_enabled).toBe(true);
+            expect(enabledRes.card.business_category).toBe("hotel");
+            expect(enabledRes.card.public_token).toBe(originalToken);
+          }
+
+          // Removing Google Reviews while AI is enabled must be rejected
+          const removeGoogleRes = await updateCard(
+            testEnv,
+            created.card.card_number,
+            mainAdminId,
+            {
+              links: [{ platform: "instagram", destination_url: "https://instagram.com/upgradeable" }],
+            },
+            { links: [{ platform: "instagram", destination_url: "https://instagram.com/upgradeable" }] }
+          );
+          expect(removeGoogleRes.success).toBe(false);
+          if (!removeGoogleRes.success) {
+            expect(removeGoogleRes.status).toBe(400);
+            expect(removeGoogleRes.error).toMatch(/requires an enabled Google Reviews destination/i);
+          }
+
+          // Disabling AI Review on existing card succeeds and preserves public_token
+          const disabledRes = await updateCard(
+            testEnv,
+            created.card.card_number,
+            mainAdminId,
+            { ai_review_enabled: false },
+            { ai_review_enabled: false }
+          );
+          expect(disabledRes.success).toBe(true);
+          if (disabledRes.success) {
+            expect(disabledRes.card.ai_review_enabled).toBe(false);
+            expect(disabledRes.card.public_token).toBe(originalToken);
           }
         });
       });

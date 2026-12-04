@@ -331,6 +331,13 @@ export function validateLinksForCard(links, qrType) {
   return null
 }
 
+export function hasEnabledGoogleReviewLink(links) {
+  return (
+    Array.isArray(links) &&
+    links.some((l) => l && l.platform === 'google_reviews' && Boolean(l.is_enabled))
+  )
+}
+
 /**
  * Validates the CreateCard form input before submission.
  */
@@ -359,12 +366,21 @@ export function validateCreateCardForm({
     if (aiReviewEnabled && (!businessCategory || !BUSINESS_CATEGORIES.includes(businessCategory))) {
       return 'A business category is required when Google Review AI Assistant is enabled.'
     }
+  } else if (qrType === 'all_in_one') {
+    if (aiReviewEnabled) {
+      if (!hasEnabledGoogleReviewLink(links)) {
+        return 'AI Review Assistant requires an enabled Google Reviews destination.'
+      }
+      if (!businessCategory || !BUSINESS_CATEGORIES.includes(businessCategory)) {
+        return 'A business category is required when Google Review AI Assistant is enabled.'
+      }
+    }
   } else {
     if (aiReviewEnabled) {
-      return 'AI Review Assistant is only available for Google Review cards.'
+      return 'AI Review Assistant is only available for Google Review or All-in-One cards.'
     }
     if (businessCategory) {
-      return 'Business category is only applicable for Google Review cards.'
+      return 'Business category is only applicable for Google Review or All-in-One cards.'
     }
   }
 
@@ -411,6 +427,10 @@ export function formatCreateCardPayload({
     payload.ai_review_enabled = Boolean(aiReviewEnabled)
     payload.business_category =
       aiReviewEnabled && businessCategory ? businessCategory : (businessCategory || null)
+  } else if (qrType === 'all_in_one' && hasEnabledGoogleReviewLink(links)) {
+    payload.ai_review_enabled = Boolean(aiReviewEnabled)
+    payload.business_category =
+      aiReviewEnabled && businessCategory ? businessCategory : (businessCategory || null)
   }
 
   return payload
@@ -443,12 +463,21 @@ export function validateEditCardForm({
     if (aiReviewEnabled && (!businessCategory || !BUSINESS_CATEGORIES.includes(businessCategory))) {
       return 'A business category is required when Google Review AI Assistant is enabled.'
     }
+  } else if (qrType === 'all_in_one') {
+    if (aiReviewEnabled) {
+      if (!hasEnabledGoogleReviewLink(links)) {
+        return 'AI Review Assistant requires an enabled Google Reviews destination.'
+      }
+      if (!businessCategory || !BUSINESS_CATEGORIES.includes(businessCategory)) {
+        return 'A business category is required when Google Review AI Assistant is enabled.'
+      }
+    }
   } else {
     if (aiReviewEnabled) {
-      return 'AI Review Assistant is only available for Google Review cards.'
+      return 'AI Review Assistant is only available for Google Review or All-in-One cards.'
     }
     if (businessCategory) {
-      return 'Business category is only applicable for Google Review cards.'
+      return 'Business category is only applicable for Google Review or All-in-One cards.'
     }
   }
 
@@ -501,7 +530,7 @@ export function formatEditCardPayload({
     }),
   }
 
-  if (qrType === 'google_review') {
+  if (qrType === 'google_review' || qrType === 'all_in_one') {
     if (aiReviewEnabled !== undefined) {
       payload.ai_review_enabled = Boolean(aiReviewEnabled)
     }

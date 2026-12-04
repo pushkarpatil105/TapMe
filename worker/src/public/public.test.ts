@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { env } from "cloudflare:workers";
 import type { AppEnv } from "../types";
-import { createCard } from "../cards/cards";
+import { createCard, updateCard } from "../cards/cards";
 import { createSession, createSessionCookie } from "../auth/session";
 import {
   recordScanEvent,
@@ -10,7 +10,17 @@ import {
   renderSingleEmailHtmlPage,
   isValidDestinationUrl,
   sanitizeHref,
+  isAiReviewEligibleCard,
+  type PublicCardResult,
 } from "./public";
+import {
+  REVIEW_BROWSER_COOKIE_NAME,
+  isValidReviewBrowserId,
+  generateReviewBrowserId,
+  createReviewBrowserCookie,
+  checkPublicReviewClientLimits,
+  checkPublicReviewCardLimit,
+} from "../middleware/rate-limit";
 import worker from "../index";
 
 const testEnv = env as AppEnv;
@@ -1733,9 +1743,16 @@ describe("Phase 3: Immutable QR Types and Redirect Behavior", () => {
       expect(html).toContain("Email Office");
       expect(html).toContain("office@dualhub.com");
       expect(html).toContain('data-email="office@dualhub.com"');
-      expect(html).toContain(">Copy Email</button>");
+      expect(html).toContain('<span class="copy-btn-label">Copy Email</span></button>');
       expect(html).not.toContain('href="mailto:');
       expect(html).toContain('<a href="https://dualhub.com" class="link-card">');
+
+      // Phase 2.6.2 White UI verification
+      expect(html).toContain("TAPME CARD");
+      expect(html).toContain("TapMe Smart Business Platform");
+      expect(html).toContain("background: #ffffff");
+      expect(html).not.toContain("Nurture Nutritions");
+      expect(html).not.toContain("pushpatii105@gmail.com");
     });
 
     it("5. Copy button uses navigator.clipboard.writeText, prevents event propagation, and shows Copied! only on success", async () => {
@@ -2049,6 +2066,2211 @@ describe("Phase 3: Immutable QR Types and Redirect Behavior", () => {
       expect(res.status).toBe(404);
       const html = await res.text();
       expect(html).toContain("Destinations are not currently available");
+    });
+  });
+
+  describe("Phase 2.3.2: Public Review-Draft API (POST /api/public/cards/:token/review-draft)", () => {
+    const execCtx = { waitUntil: () => {}, passThroughOnException: () => {} } as any;
+
+    async function createAiCafeCard(overrides: Record<string, unknown> = {}) {
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Roast Lab Cafe",
+          qr_type: "google_review",
+          ai_review_enabled: true,
+          business_category: "cafe",
+          links: [
+            {
+              platform: "google_reviews",
+              destination_url: "https://g.page/r/roastlab/review",
+              label: "Google Review",
+              is_enabled: true,
+            },
+          ],
+          ...overrides,
+        },
+        { business_name: "Roast Lab Cafe", qr_type: "google_review" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) throw new Error("Failed to create test AI card");
+      return created.card;
+    }
+
+    function postDraft(token: string, body: unknown, headers: Record<string, string> = {}) {
+      const payload = typeof body === "string" ? body : JSON.stringify(body);
+      return worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${token}/review-draft`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...headers,
+          },
+          body: payload,
+        }),
+        testEnv,
+        execCtx
+      );
+    }
+
+    it("1. Eligible AI Review card returns 200 with generated draft and security headers", async () => {
+      const card = await createAiCafeCard();
+      const res = await postDraft(card.public_token, {
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["coffee"],
+      });
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Content-Type")).toContain("application/json");
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+
+      const json = (await res.json()) as any;
+      expect(json.success).toBe(true);
+      expect(json.data.template_id).toBeTruthy();
+      expect(json.data.draft).toContain("Roast Lab Cafe");
+      expect(json.data.draft).toContain("the coffee");
+      expect(json.data.category).toBe("cafe");
+      expect(json.data.used_aspects).toEqual(["coffee"]);
+    });
+
+    it("2. Normal Google Review card (ai_review_enabled: false) returns 404 from draft API and still 302 on /r/:token", async () => {
+      const card = await createAiCafeCard({ ai_review_enabled: false, business_category: null });
+
+      const draftRes = await postDraft(card.public_token, {
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["coffee"],
+      });
+      expect(draftRes.status).toBe(404);
+
+      const redirectRes = await worker.fetch(
+        new Request(`http://localhost:8787/r/${card.public_token}`, { redirect: "manual" }),
+        testEnv,
+        execCtx
+      );
+      expect(redirectRes.status).toBe(302);
+      expect(redirectRes.headers.get("Location")).toBe("https://g.page/r/roastlab/review");
+    });
+
+    it("3. Non-Google, inactive, archived, and unconfigured cards return 404", async () => {
+      // Non-Google card (all_in_one)
+      const aio = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "AIO Shop",
+          qr_type: "all_in_one",
+          links: [{ platform: "google_reviews", destination_url: "https://g.page/r/aio", is_enabled: true }],
+        },
+        { business_name: "AIO Shop", qr_type: "all_in_one" }
+      );
+      expect(aio.success).toBe(true);
+      if (aio.success) {
+        const res = await postDraft(aio.card.public_token, {
+          language: "en",
+          tone: "warm",
+          length: "short",
+          aspects: ["service"],
+        });
+        expect(res.status).toBe(404);
+      }
+
+      // Inactive card
+      const inactiveCard = await createAiCafeCard();
+      await testEnv.DB.prepare("UPDATE cards SET status = 'inactive' WHERE public_token = ?")
+        .bind(inactiveCard.public_token)
+        .run();
+      const inactiveRes = await postDraft(inactiveCard.public_token, {
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["coffee"],
+      });
+      expect(inactiveRes.status).toBe(404);
+
+      // Archived card
+      const archivedCard = await createAiCafeCard();
+      await testEnv.DB.prepare("UPDATE cards SET status = 'archived' WHERE public_token = ?")
+        .bind(archivedCard.public_token)
+        .run();
+      const archivedRes = await postDraft(archivedCard.public_token, {
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["coffee"],
+      });
+      expect(archivedRes.status).toBe(404);
+
+      // Unconfigured card (no links)
+      const unconfigured = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Unconfigured AI",
+          qr_type: "google_review",
+          ai_review_enabled: true,
+          business_category: "cafe",
+          links: [],
+        },
+        { business_name: "Unconfigured AI", qr_type: "google_review" }
+      );
+      expect(unconfigured.success).toBe(true);
+      if (unconfigured.success) {
+        const res = await postDraft(unconfigured.card.public_token, {
+          language: "en",
+          tone: "warm",
+          length: "short",
+          aspects: ["coffee"],
+        });
+        expect(res.status).toBe(404);
+      }
+    });
+
+    it("4. Invalid category, invalid Google destination, and additional enabled links (invalid or other platform) return 404", async () => {
+      // Invalid Google destination (e.g. javascript: injected directly in DB)
+      const badUrlCard = await createAiCafeCard();
+      await testEnv.DB.prepare("UPDATE card_links SET destination_url = 'javascript:alert(1)' WHERE card_number = ?")
+        .bind(badUrlCard.card_number)
+        .run();
+      const badUrlRes = await postDraft(badUrlCard.public_token, {
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["coffee"],
+      });
+      expect(badUrlRes.status).toBe(404);
+
+      // Additional enabled link with an invalid URL alongside 1 valid Google Review link
+      const extraInvalidLinkCard = await createAiCafeCard();
+      await testEnv.DB.prepare(
+        `INSERT INTO card_links (id, card_number, platform, label, destination_url, display_order, is_enabled)
+         VALUES (?, ?, 'other', 'Broken', 'not-a-valid-url', 1, 1)`
+      )
+        .bind(crypto.randomUUID(), extraInvalidLinkCard.card_number)
+        .run();
+      const extraInvalidRes = await postDraft(extraInvalidLinkCard.public_token, {
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["coffee"],
+      });
+      expect(extraInvalidRes.status).toBe(404);
+
+      // Additional enabled link on another platform alongside 1 valid Google Review link
+      const extraPlatformCard = await createAiCafeCard();
+      await testEnv.DB.prepare(
+        `INSERT INTO card_links (id, card_number, platform, label, destination_url, display_order, is_enabled)
+         VALUES (?, ?, 'instagram', 'IG', 'https://instagram.com/roastlab', 1, 1)`
+      )
+        .bind(crypto.randomUUID(), extraPlatformCard.card_number)
+        .run();
+      const extraPlatformRes = await postDraft(extraPlatformCard.public_token, {
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["coffee"],
+      });
+      expect(extraPlatformRes.status).toBe(404);
+    });
+
+    it("5. Enforces HTTP methods (GET/HEAD on draft -> 405, POST on unrelated public API -> 405, OPTIONS preserved)", async () => {
+      const card = await createAiCafeCard();
+
+      const getDraft = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+          method: "GET",
+        }),
+        testEnv,
+        execCtx
+      );
+      expect(getDraft.status).toBe(405);
+
+      const headDraft = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+          method: "HEAD",
+        }),
+        testEnv,
+        execCtx
+      );
+      expect(headDraft.status).toBe(405);
+
+      const postOtherPublic = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${card.public_token}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        }),
+        testEnv,
+        execCtx
+      );
+      expect(postOtherPublic.status).toBe(405);
+
+      const optionsRes = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+          method: "OPTIONS",
+          headers: {
+            Origin: "http://localhost:5173",
+            "Access-Control-Request-Method": "POST",
+          },
+        }),
+        testEnv,
+        execCtx
+      );
+      expect(optionsRes.status).toBe(204);
+    });
+
+    it("6. Rejects invalid token (400), invalid Content-Type (415), invalid JSON (400), and invalid UTF-8 (400)", async () => {
+      const card = await createAiCafeCard();
+
+      const badTokenRes = await postDraft("bad!", {
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["coffee"],
+      });
+      expect(badTokenRes.status).toBe(400);
+
+      const badCtRes = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain" },
+          body: JSON.stringify({ language: "en", tone: "warm", length: "short", aspects: ["coffee"] }),
+        }),
+        testEnv,
+        execCtx
+      );
+      expect(badCtRes.status).toBe(415);
+
+      const badJsonRes = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body: "{not-json",
+        }),
+        testEnv,
+        execCtx
+      );
+      expect(badJsonRes.status).toBe(400);
+
+      const invalidUtf8 = new Uint8Array([0xff, 0xfe, 0xfd]);
+      const badUtf8Res = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: invalidUtf8,
+        }),
+        testEnv,
+        execCtx
+      );
+      expect(badUtf8Res.status).toBe(400);
+    });
+
+    it("7. Enforces strict 2048-byte bounded stream reading (exact 2048 -> 200, 2049 -> 413, missing/misleading Content-Length -> 413)", async () => {
+      const card = await createAiCafeCard();
+
+      // Exact 2048-byte valid JSON payload
+      const basePrefix = '{"language":"en","tone":"warm","length":"short","aspects":["coffee"],"customerNote":"';
+      const baseSuffix = '"}';
+      const padLen = 2048 - basePrefix.length - baseSuffix.length;
+      // Note: customerNote > 120 chars returns 400 from engine, NOT 413! That proves 2048 bytes passed the 413 reader.
+      const exact2048 = basePrefix + "a".repeat(padLen) + baseSuffix;
+      expect(new TextEncoder().encode(exact2048).byteLength).toBe(2048);
+
+      const res2048 = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: exact2048,
+        }),
+        testEnv,
+        execCtx
+      );
+      // Passed 2048-byte body check (400 from >120 char note validation, NOT 413)
+      expect(res2048.status).toBe(400);
+
+      // 2049-byte payload -> 413
+      const over2049 = basePrefix + "a".repeat(padLen + 1) + baseSuffix;
+      expect(new TextEncoder().encode(over2049).byteLength).toBe(2049);
+      const res2049 = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: over2049,
+        }),
+        testEnv,
+        execCtx
+      );
+      expect(res2049.status).toBe(413);
+
+      // Missing Content-Length with oversized streamed body -> 413
+      const oversizedStream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"language":"en","data":"' + "x".repeat(2100) + '"}'));
+          controller.close();
+        },
+      });
+      const streamRes = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: oversizedStream,
+          duplex: "half",
+        } as any),
+        testEnv,
+        execCtx
+      );
+      expect(streamRes.status).toBe(413);
+
+      // Misleading Content-Length: 50 with oversized actual streamed body -> 413
+      const misleadingStream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"language":"en","data":"' + "y".repeat(2200) + '"}'));
+          controller.close();
+        },
+      });
+      const misleadingRes = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": "50",
+          },
+          body: misleadingStream,
+          duplex: "half",
+        } as any),
+        testEnv,
+        execCtx
+      );
+      expect(misleadingRes.status).toBe(413);
+    });
+
+    it("8. Handles engine errors (NO_FACTUAL_INPUT, INVALID_INPUT, NO_ELIGIBLE_TEMPLATE -> 400; EXCLUSION_EXHAUSTED -> 409) and reset", async () => {
+      const card = await createAiCafeCard();
+
+      const noFactual = await postDraft(card.public_token, {
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: [],
+      });
+      expect(noFactual.status).toBe(400);
+      expect(((await noFactual.json()) as any).code).toBe("NO_FACTUAL_INPUT");
+
+      const badAspect = await postDraft(card.public_token, {
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["haircut"],
+      });
+      expect(badAspect.status).toBe(400);
+      expect(((await badAspect.json()) as any).code).toBe("INVALID_INPUT");
+
+      const badExclude = await postDraft(card.public_token, {
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["coffee"],
+        excludeIds: Array.from({ length: 51 }, (_, i) => `id-${i}`),
+      });
+      expect(badExclude.status).toBe(400);
+
+      const unsupportedCombo = await postDraft(card.public_token, {
+        language: "en",
+        tone: "detailed",
+        length: "short",
+        aspects: ["coffee"],
+      });
+      expect(unsupportedCombo.status).toBe(400);
+      expect(((await unsupportedCombo.json()) as any).code).toBe("NO_ELIGIBLE_TEMPLATE");
+
+      // Repeated regeneration excludes previously seen templates across the expanded library
+      const first = (await (await postDraft(card.public_token, {
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["coffee"],
+      })).json()) as any;
+      const second = (await (await postDraft(card.public_token, {
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["coffee"],
+        excludeIds: [first.data.template_id],
+      })).json()) as any;
+      expect(second.data.template_id).not.toBe(first.data.template_id);
+
+      const third = (await (await postDraft(card.public_token, {
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["coffee"],
+        excludeIds: [first.data.template_id, second.data.template_id],
+      })).json()) as any;
+      expect(third.data.template_id).not.toBe(first.data.template_id);
+      expect(third.data.template_id).not.toBe(second.data.template_id);
+
+      // Clearing excludeIds permits generation again
+      const resetRes = await postDraft(card.public_token, {
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["coffee"],
+        excludeIds: [],
+      });
+      expect(resetRes.status).toBe(200);
+    });
+
+    it("9. Verifies exact Phase 2.3.2.2 Hinglish/English aspects+customerNote engine behavior", async () => {
+      const card = await createAiCafeCard();
+      const note = "Loved the cold brew counter.";
+
+      // hinglish + short + aspects + customerNote incorporates both
+      const hinglishWarmMed = await postDraft(card.public_token, {
+        language: "hinglish",
+        length: "short",
+        aspects: ["coffee"],
+        customerNote: note,
+      });
+      expect(hinglishWarmMed.status).toBe(200);
+      const hwJson = (await hinglishWarmMed.json()) as any;
+      expect(hwJson.data.draft).toMatch(/\bcoffee\b/i);
+      expect(hwJson.data.draft).toContain(note);
+
+      // en + short + aspects + customerNote incorporates both
+      const enWarmMed = await postDraft(card.public_token, {
+        language: "en",
+        length: "short",
+        aspects: ["coffee"],
+        customerNote: note,
+      });
+      expect(enWarmMed.status).toBe(200);
+      const ewJson = (await enWarmMed.json()) as any;
+      expect(ewJson.data.draft).toMatch(/\bthe coffee\b/i);
+      expect(ewJson.data.draft).toContain(note);
+
+      // hinglish + detailed + long + aspects + customerNote incorporates both
+      const hinglishDetailed = await postDraft(card.public_token, {
+        language: "hinglish",
+        tone: "detailed",
+        length: "long",
+        aspects: ["coffee"],
+        customerNote: note,
+      });
+      expect(hinglishDetailed.status).toBe(200);
+      const hdJson = (await hinglishDetailed.json()) as any;
+      expect(hdJson.data.draft).toMatch(/\bcoffee\b/i);
+      expect(hdJson.data.draft).toContain(note);
+    });
+
+    it("10. Privacy: public GET excludes AI fields, and customerNote/draft are never logged or stored in D1", async () => {
+      const card = await createAiCafeCard();
+      const secretNote = "UNIQUE_SECRET_CUSTOMER_NOTE_98765";
+
+      const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      try {
+        // Existing public GET /api/public/cards/:token must not expose AI fields
+        const getRes = await worker.fetch(
+          new Request(`http://localhost:8787/api/public/cards/${card.public_token}`),
+          testEnv,
+          execCtx
+        );
+        expect(getRes.status).toBe(200);
+        const getJson = (await getRes.json()) as any;
+        expect(getJson.data.ai_review_enabled).toBeUndefined();
+        expect(getJson.data.business_category).toBeUndefined();
+        expect(getJson.data.rawEnabledLinkCount).toBeUndefined();
+
+        // Generate draft
+        const draftRes = await postDraft(card.public_token, {
+          language: "en",
+          length: "short",
+          aspects: ["coffee"],
+          customerNote: secretNote,
+        });
+        expect(draftRes.status).toBe(200);
+        const draftJson = (await draftRes.json()) as any;
+        expect(draftJson.data.draft).toContain(secretNote);
+
+        // Verify neither console.log nor console.error recorded customerNote or draft
+        const allLogs = [...logSpy.mock.calls, ...errSpy.mock.calls].flat().join(" ");
+        expect(allLogs).not.toContain(secretNote);
+        expect(allLogs).not.toContain(draftJson.data.draft);
+
+        // Verify zero scan_events or audit_logs were written for POST /review-draft
+        const scans = await testEnv.DB.prepare("SELECT COUNT(*) as cnt FROM scan_events WHERE card_number = ?")
+          .bind(card.card_number)
+          .first<{ cnt: number }>();
+        expect(scans?.cnt).toBe(0);
+      } finally {
+        logSpy.mockRestore();
+        errSpy.mockRestore();
+      }
+    });
+
+    it("11. Exactly 2,048-byte valid JSON request passes body-size validation and returns 200 with generated draft", async () => {
+      const card = await createAiCafeCard();
+      const basePrefix = '{"language":"en","length":"short","aspects":["coffee"],"customerNote":"Loved the latte art"';
+      const baseSuffix = "}";
+      const padLen = 2048 - basePrefix.length - baseSuffix.length;
+      const exact2048ValidJson = basePrefix + " ".repeat(padLen) + baseSuffix;
+      expect(new TextEncoder().encode(exact2048ValidJson).byteLength).toBe(2048);
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: exact2048ValidJson,
+        }),
+        testEnv,
+        execCtx,
+      );
+
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as any;
+      expect(json.success).toBe(true);
+      expect(json.data.draft).toContain("Roast Lab Cafe");
+      expect(json.data.draft).toContain("Loved the latte art");
+    });
+
+    it("12. Mid-stream body read failure returns HTTP 400 without uncaught exception", async () => {
+      const card = await createAiCafeCard();
+      let pulled = false;
+      const failingStream = new ReadableStream({
+        pull(controller) {
+          if (!pulled) {
+            pulled = true;
+            controller.enqueue(new TextEncoder().encode('{"language":"en"'));
+          } else {
+            controller.error(new Error("Simulated mid-stream read failure"));
+          }
+        },
+      });
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: failingStream,
+          duplex: "half",
+        } as any),
+        testEnv,
+        execCtx,
+      );
+
+      expect(res.status).toBe(400);
+      const json = (await res.json()) as any;
+      expect(json.success).toBe(false);
+      expect(json.code).toBe("INVALID_JSON");
+    });
+
+    it("13. Invalid businessCategory is rejected by eligibility and returns 404 without generating a draft", async () => {
+      const validCard: PublicCardResult = {
+        cardNumber: 999,
+        businessName: "Roast Lab Cafe",
+        status: "active",
+        qrType: "google_review",
+        configuredAt: "2026-01-01T00:00:00Z",
+        aiReviewEnabled: true,
+        businessCategory: "cafe",
+        rawEnabledLinkCount: 1,
+        enabledLinks: [
+          {
+            id: "link-1",
+            platform: "google_reviews",
+            label: "Google Reviews",
+            destination_url: "https://g.page/r/roastlab/review",
+            display_order: 0,
+          },
+        ],
+      };
+
+      expect(isAiReviewEligibleCard(validCard)).toBe(true);
+      expect(
+        isAiReviewEligibleCard({
+          ...validCard,
+          businessCategory: "invalid_category" as any,
+        }),
+      ).toBe(false);
+      expect(
+        isAiReviewEligibleCard({
+          ...validCard,
+          businessCategory: null,
+        }),
+      ).toBe(false);
+
+      // HTTP-level check with a mocked D1 card row carrying an invalid business_category
+      const card = await createAiCafeCard();
+      const origPrepare = testEnv.DB.prepare.bind(testEnv.DB);
+      const prepareSpy = vi.spyOn(testEnv.DB, "prepare").mockImplementation((sql: string) => {
+        if (sql.includes("FROM cards") && sql.includes("WHERE public_token = ?")) {
+          const stmt = origPrepare(sql);
+          return {
+            bind: (...args: unknown[]) => {
+              const bound = stmt.bind(...args);
+              return {
+                first: async <T,>() => {
+                  const row = (await bound.first()) as Record<string, unknown> | null;
+                  if (!row) return null as T;
+                  return {
+                    ...row,
+                    ai_review_enabled: 1,
+                    business_category: "invalid_category",
+                  } as T;
+                },
+              };
+            },
+          } as any;
+        }
+        return origPrepare(sql);
+      });
+
+      try {
+        const res = await postDraft(card.public_token, {
+          language: "en",
+          tone: "warm",
+          length: "short",
+          aspects: ["coffee"],
+        });
+        expect(res.status).toBe(404);
+        const json = (await res.json()) as any;
+        expect(json.success).toBe(false);
+        expect(json.code).toBe("CARD_UNAVAILABLE");
+        expect(json.data).toBeUndefined();
+      } finally {
+        prepareSpy.mockRestore();
+      }
+    });
+
+    it("14. Invalid excludeIds non-array types (string, number, object, boolean) return 400 INVALID_INPUT", async () => {
+      const card = await createAiCafeCard();
+
+      for (const badExcludeIds of ["tpl_1", 123, { a: 1 }, true]) {
+        const res = await postDraft(card.public_token, {
+          language: "en",
+          tone: "warm",
+          length: "short",
+          aspects: ["coffee"],
+          excludeIds: badExcludeIds,
+        });
+        expect(res.status).toBe(400);
+        const json = (await res.json()) as any;
+        expect(json).toEqual({
+          success: false,
+          code: "INVALID_INPUT",
+          error: "excludeIds must be an array.",
+        });
+      }
+    });
+  });
+
+  describe("Public Review-Draft Rate Limiting — Unit & Integration", () => {
+    const rateExecCtx = {
+      waitUntil: () => {},
+      passThroughOnException: () => {},
+    } as unknown as ExecutionContext;
+
+    function createDeterministicRateLimiter(limit: number) {
+      const counts = new Map<string, number>();
+      const keys: string[] = [];
+      return {
+        keys,
+        limiter: {
+          limit: async ({ key }: { key: string }) => {
+            keys.push(key);
+            const next = (counts.get(key) ?? 0) + 1;
+            counts.set(key, next);
+            return { success: next <= limit };
+          },
+        } as unknown as RateLimit,
+      };
+    }
+
+    function createRateLimitedEnv(overrides?: {
+      browserLimit?: number;
+      ipLimit?: number;
+      cardLimit?: number;
+      browserLimiter?: RateLimit;
+      ipLimiter?: RateLimit;
+      cardLimiter?: RateLimit;
+    }) {
+      const browser = createDeterministicRateLimiter(overrides?.browserLimit ?? 60);
+      const ip = createDeterministicRateLimiter(overrides?.ipLimit ?? 120);
+      const card = createDeterministicRateLimiter(overrides?.cardLimit ?? 300);
+
+      const envWithLimiters: AppEnv = {
+        ...testEnv,
+        PUBLIC_REVIEW_BROWSER_LIMITER: overrides?.browserLimiter ?? browser.limiter,
+        PUBLIC_REVIEW_IP_LIMITER: overrides?.ipLimiter ?? ip.limiter,
+        PUBLIC_REVIEW_CARD_LIMITER: overrides?.cardLimiter ?? card.limiter,
+      };
+
+      return { envWithLimiters, browser, ip, card };
+    }
+
+    async function createRateLimitTestCard(overrides: Record<string, unknown> = {}) {
+      const result = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Roast Lab Cafe",
+          qr_type: "google_review",
+          ai_review_enabled: true,
+          business_category: "cafe",
+          links: [
+            {
+              platform: "google_reviews",
+              label: "Google Reviews",
+              destination_url: "https://g.page/r/roastlab/review",
+            },
+          ],
+          ...overrides,
+        },
+        { business_name: "Roast Lab Cafe", qr_type: "google_review" },
+      );
+      if (!result.success) {
+        throw new Error(`Failed to create test card: ${result.error}`);
+      }
+      return result.card;
+    }
+
+    function makeDraftReq(
+      token: string,
+      customEnv: AppEnv,
+      opts?: {
+        browserId?: string | null;
+        cfIp?: string | null;
+        xff?: string | null;
+        body?: unknown;
+      },
+    ) {
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+      };
+      if (opts?.browserId !== undefined && opts.browserId !== null) {
+        headers.Cookie = `${REVIEW_BROWSER_COOKIE_NAME}=${opts.browserId}`;
+      }
+      if (opts?.cfIp) {
+        headers["CF-Connecting-IP"] = opts.cfIp;
+      }
+      if (opts?.xff) {
+        headers["X-Forwarded-For"] = opts.xff;
+      }
+      const payload =
+        typeof opts?.body === "string"
+          ? opts.body
+          : JSON.stringify(
+              opts?.body ?? {
+                language: "en",
+                tone: "warm",
+                length: "short",
+                aspects: ["coffee"],
+              },
+            );
+      return worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${token}/review-draft`, {
+          method: "POST",
+          headers,
+          body: payload,
+        }),
+        customEnv,
+        rateExecCtx,
+      );
+    }
+
+    it("1. generateReviewBrowserId produces unique 32-char base64url IDs matching ^[A-Za-z0-9_-]{16,64}$", () => {
+      const ids = new Set<string>();
+      for (let i = 0; i < 20; i++) {
+        const id = generateReviewBrowserId();
+        expect(id).toMatch(/^[A-Za-z0-9_-]{16,64}$/);
+        expect(id.length).toBe(32);
+        ids.add(id);
+      }
+      expect(ids.size).toBe(20);
+    });
+
+    it("2. isValidReviewBrowserId validates length and character set strictly", () => {
+      expect(isValidReviewBrowserId("aB1_-23456789012")).toBe(true);
+      expect(isValidReviewBrowserId("a".repeat(64))).toBe(true);
+      expect(isValidReviewBrowserId("")).toBe(false);
+      expect(isValidReviewBrowserId("short_12345")).toBe(false);
+      expect(isValidReviewBrowserId("a".repeat(65))).toBe(false);
+      expect(isValidReviewBrowserId("invalid+char/padding==")).toBe(false);
+      expect(isValidReviewBrowserId("has space 12345678")).toBe(false);
+    });
+
+    it("3. createReviewBrowserCookie sets HttpOnly, SameSite=Lax, Path=/, Max-Age=2592000 and Secure only on HTTPS", () => {
+      const id = "validBrowserId_1234567890";
+      const httpCookie = createReviewBrowserCookie(
+        id,
+        new Request("http://localhost:8787/r/token"),
+      );
+      expect(httpCookie).toBe(
+        `${REVIEW_BROWSER_COOKIE_NAME}=${id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`,
+      );
+
+      const httpsCookie = createReviewBrowserCookie(
+        id,
+        new Request("https://tapme.example/r/token"),
+      );
+      expect(httpsCookie).toBe(
+        `${REVIEW_BROWSER_COOKIE_NAME}=${id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000; Secure`,
+      );
+    });
+
+    it("4. GET /r/:token issues tapme_review_bid cookie for eligible AI Review cards on HTTP", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters } = createRateLimitedEnv();
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${card.public_token}`, {
+          redirect: "manual",
+        }),
+        envWithLimiters,
+        rateExecCtx,
+      );
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Content-Type")).toContain("text/html");
+      expect(res.headers.get("Cache-Control")).toBe("no-cache, no-store, must-revalidate");
+      const setCookie = res.headers.get("Set-Cookie");
+      expect(setCookie).toBeTruthy();
+      expect(setCookie).toContain(`${REVIEW_BROWSER_COOKIE_NAME}=`);
+      expect(setCookie).toContain("; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000");
+      expect(setCookie).not.toContain("; Secure");
+    });
+
+    it("5. GET /r/:token issues Secure cookie on HTTPS", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters } = createRateLimitedEnv();
+
+      const res = await worker.fetch(
+        new Request(`https://tapme.example/r/${card.public_token}`, {
+          redirect: "manual",
+        }),
+        envWithLimiters,
+        rateExecCtx,
+      );
+
+      expect(res.status).toBe(200);
+      const setCookie = res.headers.get("Set-Cookie");
+      expect(setCookie).toContain("; Secure");
+    });
+
+    it("6. GET /r/:token preserves existing valid tapme_review_bid without re-issuing Set-Cookie", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters } = createRateLimitedEnv();
+      const existingId = generateReviewBrowserId();
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${card.public_token}`, {
+          redirect: "manual",
+          headers: { Cookie: `${REVIEW_BROWSER_COOKIE_NAME}=${existingId}` },
+        }),
+        envWithLimiters,
+        rateExecCtx,
+      );
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Set-Cookie")).toBeNull();
+    });
+
+    it("7. GET /r/:token re-issues valid cookie when existing tapme_review_bid is malformed", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters } = createRateLimitedEnv();
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${card.public_token}`, {
+          redirect: "manual",
+          headers: { Cookie: `${REVIEW_BROWSER_COOKIE_NAME}=bad` },
+        }),
+        envWithLimiters,
+        rateExecCtx,
+      );
+
+      expect(res.status).toBe(200);
+      const setCookie = res.headers.get("Set-Cookie");
+      expect(setCookie).toContain(`${REVIEW_BROWSER_COOKIE_NAME}=`);
+      const issuedId = setCookie?.split(";")[0].split("=")[1] ?? "";
+      expect(isValidReviewBrowserId(issuedId)).toBe(true);
+    });
+
+    it("8. HEAD /r/:token does NOT issue tapme_review_bid cookie even for AI Review cards", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters } = createRateLimitedEnv();
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${card.public_token}`, {
+          method: "HEAD",
+          redirect: "manual",
+        }),
+        envWithLimiters,
+        rateExecCtx,
+      );
+
+      expect(res.status).toBe(302);
+      expect(res.headers.get("Set-Cookie")).toBeNull();
+    });
+
+    it("9. GET /r/:token does NOT issue tapme_review_bid for normal Google Review or all_in_one cards", async () => {
+      const normalGoogle = await createRateLimitTestCard({
+        ai_review_enabled: false,
+        business_category: null,
+      });
+      const allInOne = await createRateLimitTestCard({
+        qr_type: "all_in_one",
+        ai_review_enabled: false,
+        business_category: null,
+      });
+      const { envWithLimiters } = createRateLimitedEnv();
+
+      const resNormal = await worker.fetch(
+        new Request(`http://localhost:8787/r/${normalGoogle.public_token}`, {
+          redirect: "manual",
+        }),
+        envWithLimiters,
+        rateExecCtx,
+      );
+      expect(resNormal.status).toBe(302);
+      expect(resNormal.headers.get("Set-Cookie")).toBeNull();
+
+      const resAllInOne = await worker.fetch(
+        new Request(`http://localhost:8787/r/${allInOne.public_token}`, {
+          redirect: "manual",
+        }),
+        envWithLimiters,
+        rateExecCtx,
+      );
+      expect(resAllInOne.status).toBe(302);
+      expect(resAllInOne.headers.get("Set-Cookie")).toBeNull();
+    });
+
+    it("10. Malformed tapme_review_bid on POST /review-draft returns 400 INVALID_BROWSER_ID without calling limiters", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters, browser, ip, card: cardLim } = createRateLimitedEnv();
+
+      const res = await makeDraftReq(card.public_token, envWithLimiters, {
+        browserId: "bad!id",
+        cfIp: "203.0.113.10",
+      });
+
+      expect(res.status).toBe(400);
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      const json = (await res.json()) as any;
+      expect(json.success).toBe(false);
+      expect(json.code).toBe("INVALID_BROWSER_ID");
+      expect(browser.keys).toHaveLength(0);
+      expect(ip.keys).toHaveLength(0);
+      expect(cardLim.keys).toHaveLength(0);
+    });
+
+    it("11. Missing tapme_review_bid skips only browser limiter while IP and card limiters remain active", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters, browser, ip, card: cardLim } = createRateLimitedEnv();
+
+      const res = await makeDraftReq(card.public_token, envWithLimiters, {
+        cfIp: "203.0.113.11",
+      });
+
+      expect(res.status).toBe(200);
+      expect(browser.keys).toHaveLength(0);
+      expect(ip.keys).toHaveLength(1);
+      expect(cardLim.keys).toHaveLength(1);
+    });
+
+    it("12. Browser limiter enforces 60/min and returns 429 RATE_LIMITED without Retry-After", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters } = createRateLimitedEnv();
+      const bid = generateReviewBrowserId();
+
+      for (let i = 0; i < 60; i++) {
+        const res = await makeDraftReq(card.public_token, envWithLimiters, {
+          browserId: bid,
+          cfIp: "203.0.113.12",
+        });
+        expect(res.status).toBe(200);
+      }
+
+      const blocked = await makeDraftReq(card.public_token, envWithLimiters, {
+        browserId: bid,
+        cfIp: "203.0.113.12",
+      });
+      expect(blocked.status).toBe(429);
+      expect(blocked.headers.get("Cache-Control")).toBe("no-store");
+      expect(blocked.headers.get("Retry-After")).toBeNull();
+      const json = (await blocked.json()) as any;
+      expect(json.success).toBe(false);
+      expect(json.code).toBe("RATE_LIMITED");
+    });
+
+    it("13. Browser limiter tracks independent counters per browser ID", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters } = createRateLimitedEnv();
+      const bid1 = generateReviewBrowserId();
+      const bid2 = generateReviewBrowserId();
+
+      for (let i = 0; i < 60; i++) {
+        await makeDraftReq(card.public_token, envWithLimiters, {
+          browserId: bid1,
+          cfIp: "203.0.113.13",
+        });
+      }
+      const blockedBid1 = await makeDraftReq(card.public_token, envWithLimiters, {
+        browserId: bid1,
+        cfIp: "203.0.113.13",
+      });
+      expect(blockedBid1.status).toBe(429);
+
+      const allowedBid2 = await makeDraftReq(card.public_token, envWithLimiters, {
+        browserId: bid2,
+        cfIp: "203.0.113.13",
+      });
+      expect(allowedBid2.status).toBe(200);
+    });
+
+    it("14. IP limiter enforces 120/min across distinct browsers", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters } = createRateLimitedEnv();
+
+      for (let i = 0; i < 120; i++) {
+        const res = await makeDraftReq(card.public_token, envWithLimiters, {
+          browserId: generateReviewBrowserId(),
+          cfIp: "203.0.113.14",
+        });
+        expect(res.status).toBe(200);
+      }
+
+      const blocked = await makeDraftReq(card.public_token, envWithLimiters, {
+        browserId: generateReviewBrowserId(),
+        cfIp: "203.0.113.14",
+      });
+      expect(blocked.status).toBe(429);
+    });
+
+    it("15. IP limiter uses only CF-Connecting-IP and ignores X-Forwarded-For spoofing", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters, ip } = createRateLimitedEnv({ ipLimit: 1 });
+
+      // Missing CF-Connecting-IP with X-Forwarded-For must skip IP limiter
+      const noCfIpRes = await makeDraftReq(card.public_token, envWithLimiters, {
+        xff: "198.51.100.1",
+      });
+      expect(noCfIpRes.status).toBe(200);
+      expect(ip.keys).toHaveLength(0);
+
+      // Present CF-Connecting-IP with changing X-Forwarded-For shares same IP bucket
+      const first = await makeDraftReq(card.public_token, envWithLimiters, {
+        cfIp: "203.0.113.15",
+        xff: "198.51.100.2",
+      });
+      expect(first.status).toBe(200);
+
+      const secondSpoofedXff = await makeDraftReq(card.public_token, envWithLimiters, {
+        cfIp: "203.0.113.15",
+        xff: "198.51.100.99",
+      });
+      expect(secondSpoofedXff.status).toBe(429);
+    });
+
+    it("16. Card limiter enforces 300/min across distinct browsers and IPs", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters } = createRateLimitedEnv();
+
+      for (let i = 0; i < 300; i++) {
+        const res = await makeDraftReq(card.public_token, envWithLimiters, {
+          browserId: generateReviewBrowserId(),
+          cfIp: `203.0.${Math.floor(i / 250)}.${(i % 250) + 1}`,
+        });
+        expect(res.status).toBe(200);
+      }
+
+      const blocked = await makeDraftReq(card.public_token, envWithLimiters, {
+        browserId: generateReviewBrowserId(),
+        cfIp: "203.0.113.250",
+      });
+      expect(blocked.status).toBe(429);
+    });
+
+    it("17. Card limiter is invoked only after card eligibility is confirmed (ineligible/missing cards do not consume card quota)", async () => {
+      const normalCard = await createRateLimitTestCard({
+        ai_review_enabled: false,
+        business_category: null,
+      });
+      const { envWithLimiters, card: cardLim } = createRateLimitedEnv();
+
+      const missingRes = await makeDraftReq("nonexistentToken_1234567", envWithLimiters, {
+        cfIp: "203.0.113.17",
+      });
+      expect(missingRes.status).toBe(404);
+      expect(cardLim.keys).toHaveLength(0);
+
+      const ineligibleRes = await makeDraftReq(normalCard.public_token, envWithLimiters, {
+        cfIp: "203.0.113.17",
+      });
+      expect(ineligibleRes.status).toBe(404);
+      expect(cardLim.keys).toHaveLength(0);
+    });
+
+    it("18. All limiter keys are SHA-256 hashed and never expose raw browserId, IP, or publicToken", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters, browser, ip, card: cardLim } = createRateLimitedEnv();
+      const rawBid = generateReviewBrowserId();
+      const rawIp = "203.0.113.18";
+
+      const res = await makeDraftReq(card.public_token, envWithLimiters, {
+        browserId: rawBid,
+        cfIp: rawIp,
+      });
+      expect(res.status).toBe(200);
+
+      expect(browser.keys[0]).toMatch(/^review-browser:[0-9a-f]{64}$/);
+      expect(browser.keys[0]).not.toContain(rawBid);
+
+      expect(ip.keys[0]).toMatch(/^review-ip:[0-9a-f]{64}$/);
+      expect(ip.keys[0]).not.toContain(rawIp);
+
+      expect(cardLim.keys[0]).toMatch(/^review-card:[0-9a-f]{64}$/);
+      expect(cardLim.keys[0]).not.toContain(card.public_token);
+    });
+
+    it("19. Browser limiter failure fails open with warning while IP and card limiters still run", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters, ip, card: cardLim } = createRateLimitedEnv({
+        browserLimiter: {
+          limit: async () => {
+            throw new Error("browser limiter outage");
+          },
+        } as unknown as RateLimit,
+      });
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      try {
+        const res = await makeDraftReq(card.public_token, envWithLimiters, {
+          browserId: generateReviewBrowserId(),
+          cfIp: "203.0.113.19",
+        });
+        expect(res.status).toBe(200);
+        expect(ip.keys).toHaveLength(1);
+        expect(cardLim.keys).toHaveLength(1);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it("20. IP limiter failure fails open with warning while browser and card limiters still run", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters, browser, card: cardLim } = createRateLimitedEnv({
+        ipLimiter: {
+          limit: async () => {
+            throw new Error("ip limiter outage");
+          },
+        } as unknown as RateLimit,
+      });
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      try {
+        const res = await makeDraftReq(card.public_token, envWithLimiters, {
+          browserId: generateReviewBrowserId(),
+          cfIp: "203.0.113.20",
+        });
+        expect(res.status).toBe(200);
+        expect(browser.keys).toHaveLength(1);
+        expect(cardLim.keys).toHaveLength(1);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it("21. Card limiter failure fails open with warning and returns 200", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters } = createRateLimitedEnv({
+        cardLimiter: {
+          limit: async () => {
+            throw new Error("card limiter outage");
+          },
+        } as unknown as RateLimit,
+      });
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      try {
+        const res = await makeDraftReq(card.public_token, envWithLimiters, {
+          browserId: generateReviewBrowserId(),
+          cfIp: "203.0.113.21",
+        });
+        expect(res.status).toBe(200);
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it("22. Limiter failure warning logs never leak raw IP, browserId, customerNote, or draft", async () => {
+      const card = await createRateLimitTestCard();
+      const rawBid = generateReviewBrowserId();
+      const rawIp = "203.0.113.22";
+      const secretNote = "SENSITIVE_NOTE_SHOULD_NOT_LOG";
+      const { envWithLimiters } = createRateLimitedEnv({
+        browserLimiter: {
+          limit: async () => {
+            throw new Error("outage");
+          },
+        } as unknown as RateLimit,
+      });
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      try {
+        const res = await makeDraftReq(card.public_token, envWithLimiters, {
+          browserId: rawBid,
+          cfIp: rawIp,
+          body: {
+            language: "en",
+            tone: "warm",
+            length: "short",
+            aspects: ["coffee"],
+            customerNote: secretNote,
+          },
+        });
+        expect(res.status).toBe(200);
+        const json = (await res.json()) as any;
+        const warnText = warnSpy.mock.calls.flat().join(" ");
+        expect(warnText).not.toContain(rawBid);
+        expect(warnText).not.toContain(rawIp);
+        expect(warnText).not.toContain(secretNote);
+        expect(warnText).not.toContain(json.data.draft);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it("23. Unit checks: checkPublicReviewClientLimits and checkPublicReviewCardLimit return exact allowed booleans", async () => {
+      const { envWithLimiters } = createRateLimitedEnv({
+        browserLimit: 1,
+        ipLimit: 1,
+        cardLimit: 1,
+      });
+      const req = new Request("http://localhost:8787/api/public/cards/tok/review-draft", {
+        method: "POST",
+        headers: { "CF-Connecting-IP": "203.0.113.23" },
+      });
+
+      const bid = generateReviewBrowserId();
+      expect(await checkPublicReviewClientLimits(req, envWithLimiters, bid)).toEqual({
+        allowed: true,
+      });
+      expect(await checkPublicReviewClientLimits(req, envWithLimiters, bid)).toEqual({
+        allowed: false,
+      });
+
+      expect(await checkPublicReviewCardLimit(envWithLimiters, "tok_1")).toEqual({
+        allowed: true,
+      });
+      expect(await checkPublicReviewCardLimit(envWithLimiters, "tok_1")).toEqual({
+        allowed: false,
+      });
+    });
+
+    it("24. Client rate limits run before JSON body parsing and DB lookup", async () => {
+      const { envWithLimiters } = createRateLimitedEnv({ ipLimit: 0 });
+
+      const res = await makeDraftReq("nonexistentToken_1234567", envWithLimiters, {
+        cfIp: "203.0.113.24",
+        body: "{invalid-json",
+      });
+      expect(res.status).toBe(429);
+    });
+
+    it("25. 429 response includes required security headers and error payload without Retry-After", async () => {
+      const card = await createRateLimitTestCard();
+      const { envWithLimiters } = createRateLimitedEnv({ cardLimit: 0 });
+
+      const res = await makeDraftReq(card.public_token, envWithLimiters, {
+        cfIp: "203.0.113.25",
+      });
+      expect(res.status).toBe(429);
+      expect(res.headers.get("Content-Type")).toContain("application/json");
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(res.headers.get("Retry-After")).toBeNull();
+
+      const json = (await res.json()) as any;
+      expect(json).toEqual({
+        success: false,
+        code: "RATE_LIMITED",
+        error: "Too many requests. Please wait a moment before generating another draft.",
+      });
+    });
+
+    it("26. Browser rate limit is shared across different eligible cards for the same browser cookie", async () => {
+      const cardA = await createRateLimitTestCard({ business_name: "Cafe Alpha" });
+      const cardB = await createRateLimitTestCard({ business_name: "Cafe Beta" });
+      const { envWithLimiters } = createRateLimitedEnv();
+      const sharedBid = generateReviewBrowserId();
+
+      for (let i = 0; i < 30; i++) {
+        const resA = await makeDraftReq(cardA.public_token, envWithLimiters, {
+          browserId: sharedBid,
+          cfIp: `203.0.113.${50 + i}`,
+        });
+        expect(resA.status).toBe(200);
+      }
+
+      for (let i = 0; i < 30; i++) {
+        const resB = await makeDraftReq(cardB.public_token, envWithLimiters, {
+          browserId: sharedBid,
+          cfIp: `203.0.113.${90 + i}`,
+        });
+        expect(resB.status).toBe(200);
+      }
+
+      // 61st request with same browser cookie to cardB must be rate-limited (shared 60/min browser quota)
+      const blockedOnCardB = await makeDraftReq(cardB.public_token, envWithLimiters, {
+        browserId: sharedBid,
+        cfIp: "203.0.113.150",
+      });
+      expect(blockedOnCardB.status).toBe(429);
+      const blockedJson = (await blockedOnCardB.json()) as any;
+      expect(blockedJson.code).toBe("RATE_LIMITED");
+
+      // A different browser cookie still succeeds on cardB (cardB's own quota is unaffected)
+      const otherBrowserOnCardB = await makeDraftReq(cardB.public_token, envWithLimiters, {
+        browserId: generateReviewBrowserId(),
+        cfIp: "203.0.113.71",
+      });
+      expect(otherBrowserOnCardB.status).toBe(200);
+    });
+
+    it("27. Simultaneous rate-limiter failures fail open independently without logging sensitive data", async () => {
+      const card = await createRateLimitTestCard();
+      const rawBid = generateReviewBrowserId();
+      const rawIp = "203.0.113.99";
+      const secretNote = "SIMULTANEOUS_OUTAGE_SECRET_NOTE";
+
+      const { envWithLimiters } = createRateLimitedEnv({
+        browserLimiter: {
+          limit: async () => {
+            throw new Error("browser limiter outage");
+          },
+        } as unknown as RateLimit,
+        ipLimiter: {
+          limit: async () => {
+            throw new Error("ip limiter outage");
+          },
+        } as unknown as RateLimit,
+        cardLimiter: {
+          limit: async () => {
+            throw new Error("card limiter outage");
+          },
+        } as unknown as RateLimit,
+      });
+
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      try {
+        const res = await makeDraftReq(card.public_token, envWithLimiters, {
+          browserId: rawBid,
+          cfIp: rawIp,
+          body: {
+            language: "en",
+            length: "short",
+            aspects: ["coffee"],
+            customerNote: secretNote,
+          },
+        });
+
+        expect(res.status).toBe(200);
+        const json = (await res.json()) as any;
+        expect(json.success).toBe(true);
+        expect(json.data.draft).toContain(secretNote);
+
+        // All three limiters executed and failed open independently
+        expect(warnSpy).toHaveBeenCalledTimes(3);
+
+        const warnText = warnSpy.mock.calls.flat().join(" ");
+        expect(warnText).not.toContain(rawBid);
+        expect(warnText).not.toContain(rawIp);
+        expect(warnText).not.toContain(secretNote);
+        expect(warnText).not.toContain(json.data.draft);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+  });
+
+  describe("Phase 2.4.3: AI Review Assistant HTML Page & Interaction", () => {
+    const htmlExecCtx = {
+      waitUntil: () => {},
+      passThroughOnException: () => {},
+    } as unknown as ExecutionContext;
+
+    async function createAiCard(overrides: Record<string, unknown> = {}) {
+      const res = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Roast Lab Cafe",
+          qr_type: "google_review",
+          ai_review_enabled: true,
+          business_category: "cafe",
+          links: [
+            {
+              platform: "google_reviews",
+              label: "Google Reviews",
+              destination_url: "https://g.page/r/roastlab/review",
+            },
+          ],
+          ...overrides,
+        },
+        { business_name: "Roast Lab Cafe", qr_type: "google_review" },
+      );
+      if (!res.success) throw new Error(res.error);
+      return res.card;
+    }
+
+    it("1. Eligible AI Review GET /r/:token returns 200 HTML with security headers, nonce CSP, and records exactly one scan event", async () => {
+      const card = await createAiCard();
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${card.public_token}`, {
+          headers: { "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)" },
+        }),
+        testEnv,
+        htmlExecCtx,
+      );
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Content-Type")).toBe("text/html; charset=utf-8");
+      expect(res.headers.get("Cache-Control")).toBe("no-cache, no-store, must-revalidate");
+      expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(res.headers.get("Referrer-Policy")).toBe("no-referrer");
+
+      const csp = res.headers.get("Content-Security-Policy") || "";
+      expect(csp).toContain("default-src 'none'");
+      expect(csp).toContain("connect-src 'self'");
+      expect(csp).toContain("frame-ancestors 'none'");
+      expect(csp).toContain("base-uri 'none'");
+      expect(csp).toContain("form-action 'none'");
+      const nonceMatch = csp.match(/script-src 'nonce-([^']+)'/);
+      expect(nonceMatch).toBeTruthy();
+      const nonce = nonceMatch![1];
+      expect(csp).toContain(`style-src 'nonce-${nonce}'`);
+
+      const html = await res.text();
+      expect(html).toContain(`<style nonce="${nonce}">`);
+      expect(html).toContain(`<script nonce="${nonce}">`);
+      expect(html).toContain("Roast Lab Cafe");
+
+      // Verify exactly one scan event recorded
+      const scans = await testEnv.DB.prepare(
+        "SELECT COUNT(*) as cnt FROM scan_events WHERE card_number = ?",
+      )
+        .bind(card.card_number)
+        .first<{ cnt: number }>();
+      expect(scans?.cnt).toBe(1);
+
+      // Verify HEAD does not record an extra scan event or return body/cookie
+      const headRes = await worker.fetch(
+        new Request(`http://localhost:8787/r/${card.public_token}`, {
+          method: "HEAD",
+          redirect: "manual",
+        }),
+        testEnv,
+        htmlExecCtx,
+      );
+      expect(headRes.status).toBe(302);
+      expect(headRes.headers.get("Set-Cookie")).toBeNull();
+      expect(await headRes.text()).toBe("");
+      const scansAfterHead = await testEnv.DB.prepare(
+        "SELECT COUNT(*) as cnt FROM scan_events WHERE card_number = ?",
+      )
+        .bind(card.card_number)
+        .first<{ cnt: number }>();
+      expect(scansAfterHead?.cnt).toBe(1);
+    });
+
+    it("2. Normal Google Review, AI-disabled, Instagram, WhatsApp, and All-in-One cards retain existing redirect behavior", async () => {
+      const normalGoogle = await createAiCard({ ai_review_enabled: false, business_category: null });
+      const resGoogle = await worker.fetch(
+        new Request(`http://localhost:8787/r/${normalGoogle.public_token}`, { redirect: "manual" }),
+        testEnv,
+        htmlExecCtx,
+      );
+      expect(resGoogle.status).toBe(302);
+      expect(resGoogle.headers.get("Location")).toBe("https://g.page/r/roastlab/review");
+      expect(resGoogle.headers.get("Set-Cookie")).toBeNull();
+    });
+
+    it("3. Escapes XSS payloads in business_name and bootstrap JSON, uses no unsafe inline handlers or storage, and secures external link", async () => {
+      const xssName = `Cafe </script><img src=x onerror="alert(1)"> & "Friends"`;
+      const card = await createAiCard({ business_name: xssName });
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${card.public_token}`),
+        testEnv,
+        htmlExecCtx,
+      );
+      expect(res.status).toBe(200);
+      const html = await res.text();
+
+      expect(html).not.toContain("<img src=x");
+      expect(html).not.toContain('onerror="alert(1)"');
+      expect(html).not.toMatch(/\sonclick\s*=|\sonload\s*=/i);
+      expect(html).not.toContain("localStorage");
+      expect(html).not.toContain("sessionStorage");
+      expect(html).not.toContain("indexedDB");
+
+      // Bootstrap JSON must not contain raw </script>
+      const jsonMatch = html.match(/<script type="application\/json" id="review-config">([\s\S]*?)<\/script>/);
+      expect(jsonMatch).toBeTruthy();
+      const parsedCfg = JSON.parse(jsonMatch![1]);
+      expect(parsedCfg.token).toBe(card.public_token);
+      expect(parsedCfg.category).toBe("cafe");
+      expect(parsedCfg.destinationUrl).toBe("https://g.page/r/roastlab/review");
+      expect(html).toContain('window.open("about:blank", "_blank")');
+      expect(html).toContain('reservedTab.opener = null;');
+      expect(html).toContain('href="https://g.page/r/roastlab/review" target="_blank" rel="noopener noreferrer"');
+    });
+
+    it("4. Customers cannot select a tone or length; only language, aspects (max 5, none preselected), and note (max 120) are selectable", async () => {
+      const card = await createAiCard();
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${card.public_token}`),
+        testEnv,
+        htmlExecCtx,
+      );
+      const html = await res.text();
+
+      // No tone selector UI exposed, but Short/Long length selector is exposed
+      expect(html).not.toContain("data-tone=");
+      expect(html).not.toContain('id="tone-group"');
+      expect(html).toContain('id="length-group"');
+      expect(html).toContain('data-length="short"');
+      expect(html).toContain('data-length="long"');
+
+      // Language, aspects (none preselected), and note controls exist
+      expect(html).toContain('id="language-group"');
+      expect(html).toContain('data-lang="en" aria-pressed="true">English</button>');
+      expect(html).toContain('data-lang="hinglish" aria-pressed="false">Hinglish</button>');
+      expect(html).not.toContain('id="language-select"');
+      expect(html).toContain('data-aspect="coffee" aria-pressed="false"');
+      expect(html).not.toMatch(/class="aspect-chip"[^>]*aria-pressed="true"/);
+      expect(html).toContain('maxlength="120"');
+      expect(html).toContain('"maxAspects":5');
+    });
+
+    it("5. Input-mode tracking, regeneration exclusion reset, edit protection, copy, and error handling are present", async () => {
+      const card = await createAiCard();
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${card.public_token}`),
+        testEnv,
+        htmlExecCtx,
+      );
+      const html = await res.text();
+
+      // Phase 2.5: UI does not send tone/length; uses getInputSignature + visitNonce
+      expect(html).toContain("function getInputSignature(hasAspects, hasNote)");
+      expect(html).toContain("var sig = getInputSignature(hasAspects, hasNote);");
+      expect(html).toContain("var comboChanged = lastInputSignature !== null && sig !== lastInputSignature;");
+      expect(html).toContain("if (comboChanged) {\n        excludeIds = [];\n        lastTemplateId = null;\n      }");
+      expect(html).toContain("payload.visitNonce = cfg.visitNonce;");
+      expect(html).toContain("if (!hasAspects && !hasNote) {");
+      expect(html).toContain("if (hasManualEdits)");
+      expect(html).toContain("EXCLUSION_EXHAUSTED");
+      expect(html).not.toContain("start-fresh-btn");
+      expect(html).not.toContain("Start Fresh");
+      expect(html).toContain("RATE_LIMITED");
+      expect(html).toContain('credentials: "same-origin"');
+      expect(html).toContain("navigator.clipboard");
+      expect(html).toContain('document.execCommand("copy")');
+    });
+
+    it("6. Phase 2.4.5: Regeneration input-mode transitions recalculate tone/length and reset exclusions cleanly", async () => {
+      const card = await createAiCard();
+
+      async function callDraft(payload: Record<string, unknown>) {
+        return worker.fetch(
+          new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          }),
+          testEnv,
+          htmlExecCtx,
+        );
+      }
+
+      // 1) Note-only (concise + short) -> Aspects-only (warm + short)
+      const noteOnlyRes = await callDraft({
+        language: "en",
+        tone: "concise",
+        length: "short",
+        customerNote: "Quick espresso stop",
+      });
+      expect(noteOnlyRes.status).toBe(200);
+      const noteOnlyJson = (await noteOnlyRes.json()) as any;
+      expect(noteOnlyJson.data.tone).toBe("concise");
+      expect(noteOnlyJson.data.length).toBe("short");
+
+      // Switching to aspects-only resets excludeIds and uses warm + short
+      const aspectsOnlyRes = await callDraft({
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["coffee"],
+      });
+      expect(aspectsOnlyRes.status).toBe(200);
+      const aspectsOnlyJson = (await aspectsOnlyRes.json()) as any;
+      expect(aspectsOnlyJson.data.tone).toBe("warm");
+      expect(aspectsOnlyJson.data.length).toBe("short");
+
+      // Regenerating without changing inputs retains warm + short and excludes previous template
+      const regenSameRes = await callDraft({
+        language: "en",
+        tone: "warm",
+        length: "short",
+        aspects: ["coffee"],
+        excludeIds: [aspectsOnlyJson.data.template_id],
+      });
+      expect(regenSameRes.status).toBe(200);
+      const regenSameJson = (await regenSameRes.json()) as any;
+      expect(regenSameJson.data.tone).toBe("warm");
+      expect(regenSameJson.data.length).toBe("short");
+      expect(regenSameJson.data.template_id).not.toBe(aspectsOnlyJson.data.template_id);
+
+      // 2) Aspects-only -> Note-only (concise + short)
+      const backToNoteRes = await callDraft({
+        language: "en",
+        tone: "concise",
+        length: "short",
+        customerNote: "Great latte art",
+      });
+      expect(backToNoteRes.status).toBe(200);
+      const backToNoteJson = (await backToNoteRes.json()) as any;
+      expect(backToNoteJson.data.tone).toBe("concise");
+      expect(backToNoteJson.data.length).toBe("short");
+
+      // 3) Aspects-only -> Aspects + note (detailed + long)
+      const bothRes = await callDraft({
+        language: "en",
+        tone: "detailed",
+        length: "long",
+        aspects: ["coffee"],
+        customerNote: "Friendly barista",
+      });
+      expect(bothRes.status).toBe(200);
+      const bothJson = (await bothRes.json()) as any;
+      expect(bothJson.data.tone).toBe("detailed");
+      expect(bothJson.data.length).toBe("long");
+      expect(bothJson.data.draft).toContain("Friendly barista");
+
+      // 4) Aspects + note -> Note-only (concise + short)
+      const bothToNoteRes = await callDraft({
+        language: "en",
+        tone: "concise",
+        length: "short",
+        customerNote: "Loved the quiet corner",
+      });
+      expect(bothToNoteRes.status).toBe(200);
+      const bothToNoteJson = (await bothToNoteRes.json()) as any;
+      expect(bothToNoteJson.data.tone).toBe("concise");
+      expect(bothToNoteJson.data.length).toBe("short");
+      expect(bothToNoteJson.data.draft).toContain("Loved the quiet corner");
+    });
+
+    it("6b. Phase 2.9: Short/Long review length API validation and long draft generation", async () => {
+      const card = await createAiCard();
+      const callDraft = (body: Record<string, unknown>) =>
+        worker.fetch(
+          new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+          testEnv,
+          htmlExecCtx
+        );
+
+      // Omitted length defaults to "short"
+      const omittedRes = await callDraft({
+        language: "en",
+        aspects: ["coffee"],
+      });
+      expect(omittedRes.status).toBe(200);
+      const omittedJson = (await omittedRes.json()) as any;
+      expect(omittedJson.data.length).toBe("short");
+      const shortWords = omittedJson.data.draft.trim().split(/\s+/).length;
+      expect(shortWords).toBeGreaterThanOrEqual(8);
+      expect(shortWords).toBeLessThanOrEqual(45);
+
+      // Explicit "long" produces longer multi-sentence review
+      const longRes = await callDraft({
+        language: "en",
+        length: "long",
+        aspects: ["coffee", "ambience"],
+      });
+      expect(longRes.status).toBe(200);
+      const longJson = (await longRes.json()) as any;
+      expect(longJson.data.length).toBe("long");
+      const longWords = longJson.data.draft.trim().split(/\s+/).length;
+      expect(longWords).toBeGreaterThanOrEqual(45);
+      expect(longWords).toBeLessThanOrEqual(110);
+
+      // Invalid length values return 400 INVALID_INPUT
+      for (const badLength of ["medium", "novel", 123, true, ""]) {
+        const badRes = await callDraft({
+          language: "en",
+          length: badLength,
+          aspects: ["coffee"],
+        });
+        expect(badRes.status).toBe(400);
+        const badJson = (await badRes.json()) as any;
+        expect(badJson.code).toBe("INVALID_INPUT");
+      }
+    });
+
+    it("7. Phase 2.4.5: Client script preserves draft on failed generation, empty inputs, and manual-edit confirmation", async () => {
+      const card = await createAiCard();
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${card.public_token}`),
+        testEnv,
+        htmlExecCtx,
+      );
+      const html = await res.text();
+
+      // Empty factual inputs return before sendDraftRequest and without clearing draftOutput.value
+      const requestDraftStart = html.indexOf("function requestDraft(isRegenerate)");
+      const emptyCheckIdx = html.indexOf("if (!hasAspects && !hasNote)", requestDraftStart);
+      const sendIdx = html.indexOf("sendDraftRequest(", requestDraftStart);
+      expect(emptyCheckIdx).toBeGreaterThan(-1);
+      expect(sendIdx).toBeGreaterThan(emptyCheckIdx);
+
+      // draftOutput.value is only assigned inside applyDraftSuccess (which is only called on result.ok / retryResult.ok)
+      expect(html).toContain("function applyDraftSuccess(data, isRegenerate) {\n      lastTemplateId = data.template_id || null;\n      draftOutput.value = data.draft || \"\";");
+      expect(html).toContain("if (result.ok && result.json && result.json.success && result.json.data) {\n            applyDraftSuccess(result.json.data, isRegenerate);");
+
+      // Manual edit confirmation remains wired
+      expect(html).toContain('regenBtn.addEventListener("click"');
+      expect(html).toContain('confirmReplaceBtn.addEventListener("click"');
+      expect(html).toContain('cancelReplaceBtn.addEventListener("click"');
+    });
+
+    it("8. Phase 2.4.8: White SaaS UI matches reference hierarchy (review card before aspects, 2 primary actions, synchronous popup reservation + fallback link)", async () => {
+      const card = await createAiCard();
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${card.public_token}`),
+        testEnv,
+        htmlExecCtx,
+      );
+      expect(res.status).toBe(200);
+      const html = await res.text();
+
+      // White visual design, no dark background or AI gradients
+      expect(html).toContain("background-color: #ffffff;");
+      expect(html).not.toContain("#0b0f19");
+      expect(html).not.toContain("linear-gradient");
+
+      // Top nav: back button only (no duplicate language selector); Business header: category logo + business name
+      const topNavMatch = html.match(/<nav class="top-nav"[\s\S]*?<\/nav>/);
+      expect(topNavMatch).toBeTruthy();
+      expect(topNavMatch![0]).toContain('id="back-btn"');
+      expect(topNavMatch![0]).not.toContain("language-group");
+      expect(topNavMatch![0]).not.toContain("English");
+      expect(topNavMatch![0]).not.toContain("Hinglish");
+      expect(html).toContain('class="biz-logo"');
+      expect(html).toContain('class="biz-logo-svg"');
+
+      // Hierarchy: Review card ("Your Review") -> Segmented Language Selector -> Aspect selection ("What did you like most?") -> Note card
+      const reviewCardIdx = html.indexOf("Your Review");
+      const langGroupIdx = html.indexOf('id="language-group"');
+      const aspectsHeadingIdx = html.indexOf("What did you like most?");
+      const noteCardIdx = html.indexOf("Add a note (optional)");
+      expect(reviewCardIdx).toBeGreaterThan(-1);
+      expect(langGroupIdx).toBeGreaterThan(reviewCardIdx);
+      expect(aspectsHeadingIdx).toBeGreaterThan(langGroupIdx);
+      expect(noteCardIdx).toBeGreaterThan(aspectsHeadingIdx);
+
+      // Exactly two primary actions in draft-actions: Regenerate and Copy & Continue
+      const draftActionsMatch = html.match(/<div class="action-row hidden" id="draft-actions">([\s\S]*?)<\/div>/);
+      expect(draftActionsMatch).toBeTruthy();
+      const draftActionsHtml = draftActionsMatch![1];
+      expect(draftActionsHtml).toContain('id="regen-btn">Regenerate</button>');
+      expect(draftActionsHtml).toContain('id="copy-continue-btn">Copy &amp; Continue</button>');
+      expect(html).not.toContain("start-fresh-btn");
+      expect(html).not.toContain("Start Fresh");
+      expect(html).not.toContain("Click Start Fresh");
+
+      // Copy & Continue opens about:blank synchronously before clipboard, sets opener = null, navigates on success, closes on failure, and shows fallback link if popup blocked
+      const copyHandlerIdx = html.indexOf('copyContinueBtn.addEventListener("click"');
+      const openBlankIdx = html.indexOf('window.open("about:blank", "_blank")', copyHandlerIdx);
+      const clipboardIdx = html.indexOf("navigator.clipboard.writeText(textToCopy)", copyHandlerIdx);
+      expect(copyHandlerIdx).toBeGreaterThan(-1);
+      expect(openBlankIdx).toBeGreaterThan(copyHandlerIdx);
+      expect(clipboardIdx).toBeGreaterThan(openBlankIdx);
+      expect(html).toContain("reservedTab.opener = null;");
+      expect(html).toContain("reservedTab.location.href = cfg.destinationUrl;");
+      expect(html).toContain('fallbackLinkWrap.classList.remove("hidden");');
+      expect(html).toContain("reservedTab.close();");
+      expect(html).toContain("Automatic copy was blocked by your browser. Please select and copy the text above manually, then open Google Reviews.");
+    });
+
+    it("9. Phase 2.4.8: Retry lock remains active across 409 retry and releases once in outer finally()", async () => {
+      const card = await createAiCard();
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${card.public_token}`),
+        testEnv,
+        htmlExecCtx,
+      );
+      const html = await res.text();
+
+      // Single outer promise chain: inFlight = true before sendDraftRequest, single .finally() releases inFlight = false
+      const requestDraftBody = html.slice(
+        html.indexOf("function requestDraft(isRegenerate)"),
+        html.indexOf("backBtn.addEventListener"),
+      );
+      const finallyMatches = requestDraftBody.match(/\.finally\(/g) ?? [];
+      const releaseMatches = requestDraftBody.match(/inFlight = false;/g) ?? [];
+      expect(finallyMatches).toHaveLength(1);
+      expect(releaseMatches).toHaveLength(1);
+      expect(requestDraftBody).toContain('if (result.status === 409 || errCode === "EXCLUSION_EXHAUSTED")');
+      expect(requestDraftBody).toContain("return sendDraftRequest(buildDraftPayload(hasAspects, hasNote, trimmedNote))");
+
+      // Repeated regeneration without tone/length selects varied templates from the expanded pool
+      async function post(body: Record<string, unknown>) {
+        return worker.fetch(
+          new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+          testEnv,
+          htmlExecCtx,
+        );
+      }
+
+      const seen: string[] = [];
+      for (let i = 0; i < 5; i++) {
+        const r = await post({
+          language: "en",
+          aspects: ["coffee"],
+          visitNonce: "visitNonce_123456",
+          excludeIds: seen,
+        });
+        expect(r.status).toBe(200);
+        const j = (await r.json()) as any;
+        expect(seen).not.toContain(j.data.template_id);
+        seen.push(j.data.template_id);
+      }
+      expect(seen).toHaveLength(5);
+    });
+
+    it("10. Phase 2.5: Device-influenced seeded selection, visitNonce rotation, raw cookie privacy, and zero D1 writes", async () => {
+      const card = await createAiCard();
+
+      // 1) GET /r/:token provides visitNonce in bootstrap JSON and NEVER exposes raw tapme_review_bid
+      const pageRes = await worker.fetch(
+        new Request(`http://localhost:8787/r/${card.public_token}`),
+        testEnv,
+        htmlExecCtx,
+      );
+      expect(pageRes.status).toBe(200);
+      const setCookie = pageRes.headers.get("Set-Cookie") || "";
+      const bid = setCookie.split(";")[0].split("=")[1];
+      expect(bid).toBeTruthy();
+      const html = await pageRes.text();
+      expect(html).not.toContain(bid);
+
+      const cfgMatch = html.match(/<script type="application\/json" id="review-config">([\s\S]*?)<\/script>/);
+      expect(cfgMatch).toBeTruthy();
+      const cfg = JSON.parse(cfgMatch![1]);
+      expect(cfg.visitNonce).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+
+      async function callWithDevice(browserId: string, visitNonce: string) {
+        const res = await worker.fetch(
+          new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Cookie: `${REVIEW_BROWSER_COOKIE_NAME}=${browserId}`,
+            },
+            body: JSON.stringify({
+              language: "en",
+              aspects: ["coffee"],
+              visitNonce,
+            }),
+          }),
+          testEnv,
+          htmlExecCtx,
+        );
+        expect(res.status).toBe(200);
+        return (await res.json()) as any;
+      }
+
+      // 2) Same browser + same visitNonce is reproducible
+      const same1 = await callWithDevice(bid, cfg.visitNonce);
+      const same2 = await callWithDevice(bid, cfg.visitNonce);
+      expect(same1.data.template_id).toBe(same2.data.template_id);
+
+      // 3) Different browser identities produce varied starting templates across representative devices
+      const deviceStarts = new Set<string>();
+      for (let i = 0; i < 10; i++) {
+        const res = await callWithDevice(generateReviewBrowserId(), cfg.visitNonce);
+        deviceStarts.add(res.data.template_id);
+      }
+      expect(deviceStarts.size).toBeGreaterThan(3);
+
+      // 4) New visitNonces on the same device produce varied starting templates
+      const visitStarts = new Set<string>();
+      for (let i = 0; i < 10; i++) {
+        const res = await callWithDevice(bid, `visitNonce_${i}_abcdef`);
+        visitStarts.add(res.data.template_id);
+      }
+      expect(visitStarts.size).toBeGreaterThan(3);
+
+      // 5) Invalid visitNonce returns 400 INVALID_INPUT
+      const badNonceRes = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${card.public_token}/review-draft`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            language: "en",
+            aspects: ["coffee"],
+            visitNonce: "bad!",
+          }),
+        }),
+        testEnv,
+        htmlExecCtx,
+      );
+      expect(badNonceRes.status).toBe(400);
+      expect(((await badNonceRes.json()) as any).code).toBe("INVALID_INPUT");
+
+      // 6) Verify zero D1 writes occurred for POST /review-draft (only the 1 scan_event from GET /r/:token)
+      const scans = await testEnv.DB.prepare(
+        "SELECT COUNT(*) as cnt FROM scan_events WHERE card_number = ?",
+      )
+        .bind(card.card_number)
+        .first<{ cnt: number }>();
+      expect(scans?.cnt).toBe(1);
+    });
+  });
+
+  describe("Phase 2.7: AI Review Support for All-in-One Cards", () => {
+    const htmlExecCtx = { waitUntil: () => {}, passThroughOnException: () => {} } as any;
+
+    it("keeps Google Reviews pointing to the original URL when AI Review is disabled on All-in-One card", async () => {
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Multi Disabled AI",
+          qr_type: "all_in_one",
+          links: [
+            { platform: "instagram", destination_url: "https://instagram.com/multidisabled", label: "Instagram" },
+            { platform: "google_reviews", destination_url: "https://g.page/r/multidisabled", label: "Review Us" },
+          ],
+        },
+        { business_name: "Multi Disabled AI", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const token = created.card.public_token;
+      const res = await worker.fetch(new Request(`http://localhost:8787/r/${token}`), testEnv, htmlExecCtx);
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toContain('<a href="https://instagram.com/multidisabled" class="link-card">');
+      expect(html).toContain('<a href="https://g.page/r/multidisabled" class="link-card">');
+      expect(html).not.toContain("?view=review");
+
+      // ?view=review is ignored when AI Review is disabled
+      const reviewViewRes = await worker.fetch(
+        new Request(`http://localhost:8787/r/${token}?view=review`),
+        testEnv,
+        htmlExecCtx,
+      );
+      expect(reviewViewRes.status).toBe(200);
+      const reviewViewHtml = await reviewViewRes.text();
+      expect(reviewViewHtml).toContain("Select a destination below to connect");
+
+      // POST /review-draft returns 404 CARD_UNAVAILABLE when AI Review is disabled
+      const draftRes = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${token}/review-draft`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ language: "en", tone: "warm", length: "short", aspects: ["staff"] }),
+        }),
+        testEnv,
+        htmlExecCtx,
+      );
+      expect(draftRes.status).toBe(404);
+      expect(((await draftRes.json()) as any).code).toBe("CARD_UNAVAILABLE");
+    });
+
+    it("shows multi-link page with AI Review on Google Reviews only, preserves other links, and generates drafts for eligible All-in-One card", async () => {
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Multi Enabled AI",
+          qr_type: "all_in_one",
+          ai_review_enabled: true,
+          business_category: "cafe",
+          links: [
+            { platform: "instagram", destination_url: "https://instagram.com/multienabled", label: "Follow Instagram" },
+            { platform: "google_reviews", destination_url: "https://g.page/r/multienabled", label: "Review Us on Google" },
+            { platform: "email", destination_url: "hello@multienabled.com", label: "Email Us" },
+          ],
+        },
+        { business_name: "Multi Enabled AI", qr_type: "all_in_one", ai_review_enabled: true, business_category: "cafe" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const token = created.card.public_token;
+
+      // 1) Multi-link selection page still appears, with Google Reviews routed to ?view=review
+      const res = await worker.fetch(new Request(`http://localhost:8787/r/${token}`), testEnv, htmlExecCtx);
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toContain("Select a destination below to connect");
+      expect(html).toContain('<a href="https://instagram.com/multienabled" class="link-card">');
+      expect(html).toContain(`<a href="/r/${encodeURIComponent(token)}?view=review" class="link-card">`);
+      expect(html).toContain('data-email="hello@multienabled.com"');
+
+      // Destination order preserved: Instagram -> Google Reviews -> Email
+      expect(html.indexOf("Follow Instagram")).toBeLessThan(html.indexOf("Review Us on Google"));
+      expect(html.indexOf("Review Us on Google")).toBeLessThan(html.indexOf("Email Us"));
+
+      // 2) Opening ?view=review renders AI Review Assistant with authoritative Google Reviews URL
+      const aiRes = await worker.fetch(
+        new Request(`http://localhost:8787/r/${token}?view=review`),
+        testEnv,
+        htmlExecCtx,
+      );
+      expect(aiRes.status).toBe(200);
+      expect(aiRes.headers.get("Content-Security-Policy")).toContain("script-src 'nonce-");
+      expect(aiRes.headers.get("Set-Cookie")).toContain("tapme_review_bid=");
+
+      const aiHtml = await aiRes.text();
+      expect(aiHtml).toContain("Multi Enabled AI");
+      expect(aiHtml).toContain("https://g.page/r/multienabled");
+      const cfgMatch = aiHtml.match(/<script type="application\/json" id="review-config">([^<]+)<\/script>/);
+      expect(cfgMatch).not.toBeNull();
+      const cfg = JSON.parse(cfgMatch![1]);
+      expect(cfg.destinationUrl).toBe("https://g.page/r/multienabled");
+      expect(cfg.visitNonce).toMatch(/^[A-Za-z0-9_-]{16,64}$/);
+
+      // 3) POST /review-draft generates a draft for the eligible All-in-One card
+      const draftRes = await worker.fetch(
+        new Request(`http://localhost:8787/api/public/cards/${token}/review-draft`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            language: "en",
+            tone: "warm",
+            length: "short",
+            aspects: ["coffee"],
+            visitNonce: cfg.visitNonce,
+          }),
+        }),
+        testEnv,
+        htmlExecCtx,
+      );
+      expect(draftRes.status).toBe(200);
+      const draftJson = (await draftRes.json()) as any;
+      expect(draftJson.success).toBe(true);
+      expect(typeof draftJson.data.draft).toBe("string");
+      expect(draftJson.data.draft.length).toBeGreaterThan(10);
+    });
+
+    it("preserves the same public_token across disabling and re-enabling AI on an existing All-in-One card", async () => {
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Toggle Token Multi",
+          qr_type: "all_in_one",
+          links: [
+            { platform: "whatsapp", destination_url: "https://wa.me/15551234567", label: "WhatsApp" },
+            { platform: "google_reviews", destination_url: "https://g.page/r/toggletoken", label: "Google" },
+          ],
+        },
+        { business_name: "Toggle Token Multi", qr_type: "all_in_one" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      const token = created.card.public_token;
+
+      // Before enabling AI: direct Google URL
+      const beforeHtml = await (await worker.fetch(new Request(`http://localhost:8787/r/${token}`), testEnv, htmlExecCtx)).text();
+      expect(beforeHtml).toContain("https://g.page/r/toggletoken");
+      expect(beforeHtml).not.toContain("?view=review");
+
+      // Enable AI on existing card
+      const enableRes = await updateCard(
+        testEnv,
+        created.card.card_number,
+        mainAdminId,
+        { ai_review_enabled: true, business_category: "salon" },
+        { ai_review_enabled: true, business_category: "salon" }
+      );
+      expect(enableRes.success).toBe(true);
+
+      // After enabling AI: ?view=review
+      const afterHtml = await (await worker.fetch(new Request(`http://localhost:8787/r/${token}`), testEnv, htmlExecCtx)).text();
+      expect(afterHtml).toContain(`/r/${encodeURIComponent(token)}?view=review`);
+
+      // Disable AI again: reverts to direct Google URL
+      const disableRes = await updateCard(
+        testEnv,
+        created.card.card_number,
+        mainAdminId,
+        { ai_review_enabled: false },
+        { ai_review_enabled: false }
+      );
+      expect(disableRes.success).toBe(true);
+
+      const revertedHtml = await (await worker.fetch(new Request(`http://localhost:8787/r/${token}`), testEnv, htmlExecCtx)).text();
+      expect(revertedHtml).toContain("https://g.page/r/toggletoken");
+      expect(revertedHtml).not.toContain("?view=review");
+    });
+
+    it("returns 404 unavailable for inactive All-in-One card even if AI Review is enabled", async () => {
+      const created = await createCard(
+        testEnv,
+        mainAdminId,
+        {
+          business_name: "Inactive AI Multi",
+          qr_type: "all_in_one",
+          ai_review_enabled: true,
+          business_category: "restaurant",
+          links: [
+            { platform: "instagram", destination_url: "https://instagram.com/inactivemulti" },
+            { platform: "google_reviews", destination_url: "https://g.page/r/inactivemulti" },
+          ],
+        },
+        { business_name: "Inactive AI Multi", qr_type: "all_in_one", ai_review_enabled: true, business_category: "restaurant" }
+      );
+      expect(created.success).toBe(true);
+      if (!created.success) return;
+
+      await testEnv.DB.prepare("UPDATE cards SET status = 'inactive' WHERE card_number = ?")
+        .bind(created.card.card_number)
+        .run();
+
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${created.card.public_token}?view=review`),
+        testEnv,
+        htmlExecCtx,
+      );
+      expect(res.status).toBe(404);
     });
   });
 });

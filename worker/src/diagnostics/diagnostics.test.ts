@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { telemetry } from "./telemetry";
 import { getSystemHealth } from "./diagnostics";
-import { createSession } from "../auth/session";
 
 describe("TapMe Phase 7 — Diagnostics & Telemetry Unit Tests", () => {
   beforeEach(() => {

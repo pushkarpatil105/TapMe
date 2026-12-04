@@ -187,7 +187,10 @@ export function CardDetailsModal({
                     </span>
                   </div>
                 </div>
-                {card.qr_type === 'google_review' && (
+                {(card.qr_type === 'google_review' ||
+                  (card.qr_type === 'all_in_one' &&
+                    (card.ai_review_enabled ||
+                      card.links?.some((l) => l.platform === 'google_reviews')))) && (
                   <div className="details-item">
                     <span className="details-label">AI Review Assistant</span>
                     <span

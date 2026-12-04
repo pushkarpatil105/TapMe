@@ -6,6 +6,7 @@ import {
   QR_TYPE_OPTIONS,
   PLATFORM_OPTIONS,
   BUSINESS_CATEGORY_OPTIONS,
+  hasEnabledGoogleReviewLink,
   validateCreateCardForm,
   formatCreateCardPayload,
 } from '../../utils/card-workflow'
@@ -25,18 +26,25 @@ export function CreateCardModal({ onClose, onCardCreated }) {
   const availablePlatforms = PLATFORM_OPTIONS.filter((p) =>
     activeQrConfig.allowedPlatforms.includes(p.value)
   )
+  const hasGoogleReviewDest = hasEnabledGoogleReviewLink(links)
+  const showAiReviewConfig =
+    qrType === 'google_review' ||
+    (qrType === 'all_in_one' && (hasGoogleReviewDest || aiReviewEnabled))
 
   const handleQrTypeChange = (newQrType) => {
     if (!QR_TYPES.includes(newQrType)) return
     setQrType(newQrType)
     setErrorMessage('')
 
-    if (newQrType !== 'google_review') {
+    if (newQrType !== 'google_review' && newQrType !== 'all_in_one') {
       setAiReviewEnabled(false)
       setBusinessCategory(null)
-    } else {
+    } else if (newQrType === 'google_review') {
       setAiReviewEnabled(false)
       setBusinessCategory('restaurant')
+    } else {
+      setAiReviewEnabled(false)
+      setBusinessCategory(null)
     }
 
     const targetConfig = QR_TYPE_CONFIG[newQrType]
@@ -94,11 +102,11 @@ export function CreateCardModal({ onClose, onCardCreated }) {
     if (isSubmitting) return
 
     setErrorMessage('')
-    const effectiveAiReviewEnabled = qrType === 'google_review' ? aiReviewEnabled : false
-    const effectiveBusinessCategory =
-      qrType === 'google_review'
-        ? (effectiveAiReviewEnabled ? (businessCategory || 'restaurant') : (businessCategory || null))
-        : null
+    const supportsAiReview = qrType === 'google_review' || qrType === 'all_in_one'
+    const effectiveAiReviewEnabled = supportsAiReview ? aiReviewEnabled : false
+    const effectiveBusinessCategory = supportsAiReview
+      ? (effectiveAiReviewEnabled ? (businessCategory || 'restaurant') : (businessCategory || null))
+      : null
 
     const validationError = validateCreateCardForm({
       businessName,
@@ -312,8 +320,8 @@ export function CreateCardModal({ onClose, onCardCreated }) {
                 />
               </div>
 
-              {/* Google Review AI Assistant Configuration (only for Google Review cards) */}
-              {qrType === 'google_review' && (
+              {/* Google Review AI Assistant Configuration (Google Review cards or All-in-One with Google Reviews) */}
+              {showAiReviewConfig && (
                 <div className="form-group link-editor-card">
                   <label className="link-enabled-checkbox font-medium">
                     <input
@@ -333,6 +341,12 @@ export function CreateCardModal({ onClose, onCardCreated }) {
                   <span className="text-dim text-xs block">
                     Enable AI-assisted customer review suggestions tailored to your business.
                   </span>
+
+                  {qrType === 'all_in_one' && aiReviewEnabled && !hasGoogleReviewDest && (
+                    <div className="alert-error mt-2 mb-0" role="alert">
+                      AI Review requires an enabled Google Reviews destination. Add or enable Google Reviews, or disable AI Review.
+                    </div>
+                  )}
 
                   {aiReviewEnabled && (
                     <div className="form-group mt-2 mb-0">

@@ -25,6 +25,7 @@ import {
 import {
 	handlePublicRedirect,
 	handlePublicCardApi,
+	handlePublicReviewDraft,
 	isValidPublicToken,
 } from "./public/public";
 import { listStaff, createStaff, changeStaffStatus, type StaffLifecycleAction } from "./staff/staff";
@@ -85,8 +86,27 @@ export default {
 			return handlePublicRedirect(request, env, url);
 		}
 
-		// 2b. Public customer API route: GET /api/public/cards/:public_token
+		// 2b. Public customer API routes
 		if (isPublicApiRoute) {
+			const reviewDraftMatch = url.pathname.match(
+				/^\/api\/public\/cards\/([^/]+)\/review-draft$/,
+			);
+
+			if (reviewDraftMatch) {
+				if (request.method !== "POST") {
+					return withCors(
+						errorResponse("Method not allowed.", 405),
+						request,
+						env,
+					);
+				}
+				return withCors(
+					await handlePublicReviewDraft(request, env, reviewDraftMatch[1]),
+					request,
+					env,
+				);
+			}
+
 			if (request.method !== "GET" && request.method !== "HEAD") {
 				return withCors(
 					errorResponse("Method not allowed.", 405),
