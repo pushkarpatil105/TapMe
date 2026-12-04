@@ -1478,23 +1478,29 @@ export function renderAiReviewAssistantHtmlPage(options: AiReviewPageOptions): s
       color: #0d8a4b;
       text-align: center;
     }
-    .fallback-link-wrap {
-      margin-top: 8px;
-      text-align: center;
+    .continue-google-wrap {
+      margin-top: 10px;
     }
-    .fallback-link {
-      display: inline-flex;
+    .continue-google-btn {
+      display: flex;
       align-items: center;
       justify-content: center;
-      min-height: 44px;
-      padding: 8px 18px;
-      border-radius: 999px;
+      gap: 8px;
+      width: 100%;
+      min-height: 46px;
+      padding: 10px 18px;
+      border-radius: 12px;
       background: #f0fdf4;
       border: 1px solid #16a34a;
       color: #14532d;
       font-size: 14px;
       font-weight: 600;
       text-decoration: none;
+      text-align: center;
+    }
+    .continue-google-btn:hover {
+      background: #dcfce7;
+      border-color: #15803d;
     }
     textarea:focus-visible, input:focus-visible, button:focus-visible, select:focus-visible, a:focus-visible {
       outline: 2px solid #0d8a4b;
@@ -1561,7 +1567,7 @@ export function renderAiReviewAssistantHtmlPage(options: AiReviewPageOptions): s
 
     <div class="action-row hidden" id="draft-actions">
       <button type="button" class="secondary-btn" id="regen-btn">Regenerate</button>
-      <button type="button" class="primary-btn" id="copy-continue-btn">Copy &amp; Continue</button>
+      <button type="button" class="primary-btn" id="copy-review-btn">Copy Review</button>
     </div>
 
     <div class="confirm-box hidden" id="regen-confirm">
@@ -1574,8 +1580,8 @@ export function renderAiReviewAssistantHtmlPage(options: AiReviewPageOptions): s
 
     <div class="alert-box hidden" id="error-box" role="alert"></div>
     <div class="status-msg" id="status-msg" role="status" aria-live="polite"></div>
-    <div class="fallback-link-wrap hidden" id="fallback-link-wrap">
-      <a id="fallback-google-link" class="fallback-link" href="${safeDestination}" target="_blank" rel="noopener noreferrer">Open Google Reviews</a>
+    <div class="continue-google-wrap" id="continue-google-wrap">
+      <a id="continue-google-link" class="continue-google-btn" href="${safeDestination}" target="_blank" rel="noopener noreferrer">Continue to Google Reviews</a>
     </div>
   </main>
 
@@ -1597,6 +1603,7 @@ export function renderAiReviewAssistantHtmlPage(options: AiReviewPageOptions): s
     var hasGeneratedDraft = false;
     var hasManualEdits = false;
     var inFlight = false;
+    var copyInFlight = false;
 
     var backBtn = document.getElementById("back-btn");
     var langGroup = document.getElementById("language-group");
@@ -1611,13 +1618,13 @@ export function renderAiReviewAssistantHtmlPage(options: AiReviewPageOptions): s
     var draftOutput = document.getElementById("draft-output");
     var draftCounter = document.getElementById("draft-counter");
     var regenBtn = document.getElementById("regen-btn");
-    var copyContinueBtn = document.getElementById("copy-continue-btn");
+    var copyReviewBtn = document.getElementById("copy-review-btn");
     var regenConfirm = document.getElementById("regen-confirm");
     var confirmReplaceBtn = document.getElementById("confirm-replace-btn");
     var cancelReplaceBtn = document.getElementById("cancel-replace-btn");
     var errorBox = document.getElementById("error-box");
     var statusMsg = document.getElementById("status-msg");
-    var fallbackLinkWrap = document.getElementById("fallback-link-wrap");
+    var continueGoogleLink = document.getElementById("continue-google-link");
 
     function getTrimmedNote() {
       return (noteInput.value || "").replace(/[\\x00-\\x1F\\x7F]/g, " ").trim();
@@ -1671,7 +1678,7 @@ export function renderAiReviewAssistantHtmlPage(options: AiReviewPageOptions): s
       generateBtn.setAttribute("aria-busy", inFlight ? "true" : "false");
       regenBtn.disabled = inFlight;
       regenBtn.textContent = inFlight ? "Regenerating..." : "Regenerate";
-      copyContinueBtn.disabled = inFlight || !draftOutput.value.trim();
+      copyReviewBtn.disabled = inFlight || copyInFlight || !draftOutput.value.trim();
     }
 
     function mapErrorMessage(code, status) {
@@ -1744,7 +1751,6 @@ export function renderAiReviewAssistantHtmlPage(options: AiReviewPageOptions): s
       if (inFlight) return;
       setError("");
       setStatus("");
-      fallbackLinkWrap.classList.add("hidden");
       regenConfirm.classList.add("hidden");
 
       var hasAspects = selectedAspects.length > 0;
@@ -1876,73 +1882,94 @@ export function renderAiReviewAssistantHtmlPage(options: AiReviewPageOptions): s
       regenConfirm.classList.add("hidden");
     });
 
-    copyContinueBtn.addEventListener("click", function () {
+    copyReviewBtn.addEventListener("click", function () {
+      if (copyInFlight) return;
       var textToCopy = draftOutput.value || "";
       if (!textToCopy.trim()) {
-        setError("Write or generate a review before continuing.");
+        setError("Write or generate a review before copying.");
         return;
       }
 
       setError("");
       setStatus("");
-      fallbackLinkWrap.classList.add("hidden");
 
-      var reservedTab = null;
-      try {
-        reservedTab = window.open("about:blank", "_blank");
-        if (reservedTab) {
-          reservedTab.opener = null;
-        }
-      } catch (e) {
-        reservedTab = null;
+      function selectDraftForManualCopy() {
+        try {
+          draftOutput.focus();
+          if (typeof draftOutput.setSelectionRange === "function") {
+            draftOutput.setSelectionRange(0, textToCopy.length);
+          } else if (typeof draftOutput.select === "function") {
+            draftOutput.select();
+          }
+        } catch (e) {}
       }
 
       function onCopySuccess() {
-        if (reservedTab && !reservedTab.closed && cfg.destinationUrl) {
-          reservedTab.location.href = cfg.destinationUrl;
-          setStatus("Review copied! Google Reviews opened in a new tab.");
-        } else {
-          setStatus("Review copied! Tap Open Google Reviews below to continue.");
-          fallbackLinkWrap.classList.remove("hidden");
-        }
+        copyInFlight = false;
+        updateUiState();
+        setStatus("Review copied! Now tap Continue to Google Reviews.");
       }
 
       function onCopyFailure() {
-        if (reservedTab && !reservedTab.closed) {
-          try {
-            reservedTab.close();
-          } catch (e) {}
-        }
+        copyInFlight = false;
+        updateUiState();
         setStatus("");
-        setError("Automatic copy was blocked by your browser. Please select and copy the text above manually, then open Google Reviews.");
+        setError("Automatic copy was blocked. Please select and copy the text above manually, then tap Continue to Google Reviews.");
+        selectDraftForManualCopy();
       }
 
-      function fallbackCopy() {
+      function execCommandFallbackCopy() {
         try {
           var ta = document.createElement("textarea");
           ta.value = textToCopy;
           ta.setAttribute("readonly", "");
           ta.style.position = "fixed";
+          ta.style.top = "0";
+          ta.style.left = "0";
           ta.style.opacity = "0";
+          ta.style.fontSize = "16px";
           document.body.appendChild(ta);
           ta.focus();
           ta.select();
-          var ok = document.execCommand("copy");
+          if (typeof ta.setSelectionRange === "function") {
+            ta.setSelectionRange(0, textToCopy.length);
+          }
+          var ok = typeof document.execCommand === "function" && document.execCommand("copy");
           document.body.removeChild(ta);
-          if (ok) {
+          return Boolean(ok);
+        } catch (err) {
+          return false;
+        }
+      }
+
+      copyInFlight = true;
+      updateUiState();
+
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+          Promise.resolve(navigator.clipboard.writeText(textToCopy)).then(
+            onCopySuccess,
+            function () {
+              if (execCommandFallbackCopy()) {
+                onCopySuccess();
+              } else {
+                onCopyFailure();
+              }
+            }
+          );
+        } catch (err) {
+          if (execCommandFallbackCopy()) {
             onCopySuccess();
           } else {
             onCopyFailure();
           }
-        } catch (err) {
+        }
+      } else {
+        if (execCommandFallbackCopy()) {
+          onCopySuccess();
+        } else {
           onCopyFailure();
         }
-      }
-
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        navigator.clipboard.writeText(textToCopy).then(onCopySuccess, fallbackCopy);
-      } else {
-        fallbackCopy();
       }
     });
 

@@ -3633,8 +3633,9 @@ describe("Phase 3: Immutable QR Types and Redirect Behavior", () => {
       expect(parsedCfg.token).toBe(card.public_token);
       expect(parsedCfg.category).toBe("cafe");
       expect(parsedCfg.destinationUrl).toBe("https://g.page/r/roastlab/review");
-      expect(html).toContain('window.open("about:blank", "_blank")');
-      expect(html).toContain('reservedTab.opener = null;');
+      expect(html).not.toContain('window.open("about:blank", "_blank")');
+      expect(html).toContain('id="copy-review-btn"');
+      expect(html).toContain('id="continue-google-link"');
       expect(html).toContain('href="https://g.page/r/roastlab/review" target="_blank" rel="noopener noreferrer"');
     });
 
@@ -3896,28 +3897,216 @@ describe("Phase 3: Immutable QR Types and Redirect Behavior", () => {
       expect(aspectsHeadingIdx).toBeGreaterThan(langGroupIdx);
       expect(noteCardIdx).toBeGreaterThan(aspectsHeadingIdx);
 
-      // Exactly two primary actions in draft-actions: Regenerate and Copy & Continue
+      // Exactly two primary actions in draft-actions: Regenerate and Copy Review
       const draftActionsMatch = html.match(/<div class="action-row hidden" id="draft-actions">([\s\S]*?)<\/div>/);
       expect(draftActionsMatch).toBeTruthy();
       const draftActionsHtml = draftActionsMatch![1];
       expect(draftActionsHtml).toContain('id="regen-btn">Regenerate</button>');
-      expect(draftActionsHtml).toContain('id="copy-continue-btn">Copy &amp; Continue</button>');
+      expect(draftActionsHtml).toContain('id="copy-review-btn">Copy Review</button>');
       expect(html).not.toContain("start-fresh-btn");
       expect(html).not.toContain("Start Fresh");
       expect(html).not.toContain("Click Start Fresh");
 
-      // Copy & Continue opens about:blank synchronously before clipboard, sets opener = null, navigates on success, closes on failure, and shows fallback link if popup blocked
-      const copyHandlerIdx = html.indexOf('copyContinueBtn.addEventListener("click"');
-      const openBlankIdx = html.indexOf('window.open("about:blank", "_blank")', copyHandlerIdx);
-      const clipboardIdx = html.indexOf("navigator.clipboard.writeText(textToCopy)", copyHandlerIdx);
+      // Separate always-visible Continue to Google Reviews link using configured Google Review URL
+      const continueWrapMatch = html.match(/<div class="continue-google-wrap" id="continue-google-wrap">([\s\S]*?)<\/div>/);
+      expect(continueWrapMatch).toBeTruthy();
+      expect(continueWrapMatch![1]).toContain('id="continue-google-link"');
+      expect(continueWrapMatch![1]).toContain('target="_blank"');
+      expect(continueWrapMatch![1]).toContain('rel="noopener noreferrer"');
+      expect(continueWrapMatch![1]).toContain("Continue to Google Reviews");
+      expect(continueWrapMatch![1]).not.toContain("hidden");
+
+      // Copy Review never calls window.open() and calls navigator.clipboard.writeText directly inside click handler
+      const copyHandlerIdx = html.indexOf('copyReviewBtn.addEventListener("click"');
       expect(copyHandlerIdx).toBeGreaterThan(-1);
-      expect(openBlankIdx).toBeGreaterThan(copyHandlerIdx);
-      expect(clipboardIdx).toBeGreaterThan(openBlankIdx);
-      expect(html).toContain("reservedTab.opener = null;");
-      expect(html).toContain("reservedTab.location.href = cfg.destinationUrl;");
-      expect(html).toContain('fallbackLinkWrap.classList.remove("hidden");');
-      expect(html).toContain("reservedTab.close();");
-      expect(html).toContain("Automatic copy was blocked by your browser. Please select and copy the text above manually, then open Google Reviews.");
+      const copyHandlerSlice = html.slice(copyHandlerIdx, html.indexOf("</script>", copyHandlerIdx));
+      expect(copyHandlerSlice).not.toContain("window.open");
+      expect(copyHandlerSlice).toContain("navigator.clipboard.writeText(textToCopy)");
+      expect(copyHandlerSlice).toContain("setSelectionRange(0, textToCopy.length)");
+      expect(html).toContain("Review copied! Now tap Continue to Google Reviews.");
+      expect(html).toContain("Automatic copy was blocked. Please select and copy the text above manually, then tap Continue to Google Reviews.");
+    });
+
+    it("8b. Phase 2.11: Decoupled Copy Review handles success, NotAllowedError, unavailable clipboard, and manual selection fallback without blocking Google Reviews", async () => {
+      const card = await createAiCard();
+      const res = await worker.fetch(
+        new Request(`http://localhost:8787/r/${card.public_token}`),
+        testEnv,
+        htmlExecCtx,
+      );
+      const html = await res.text();
+      const cfgMatch = html.match(/<script type="application\/json" id="review-config">([\s\S]*?)<\/script>/);
+      expect(cfgMatch).toBeTruthy();
+      const scriptMatch = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/);
+      expect(scriptMatch).toBeTruthy();
+
+      function createMockElement(id: string) {
+        const listeners: Record<string, Array<() => void>> = {};
+        const classes = new Set<string>(id === "draft-actions" || id === "error-box" || id === "regen-confirm" ? ["hidden"] : []);
+        const attrs: Record<string, string> = {};
+        return {
+          id,
+          value: "",
+          textContent: "",
+          disabled: false,
+          style: {} as Record<string, string>,
+          selectionStart: 0,
+          selectionEnd: 0,
+          focused: false,
+          selected: false,
+          classList: {
+            add: (c: string) => classes.add(c),
+            remove: (c: string) => classes.delete(c),
+            contains: (c: string) => classes.has(c),
+          },
+          setAttribute: (k: string, v: string) => {
+            attrs[k] = v;
+          },
+          getAttribute: (k: string) => attrs[k] ?? null,
+          addEventListener: (ev: string, fn: () => void) => {
+            listeners[ev] ??= [];
+            listeners[ev].push(fn);
+          },
+          click: () => {
+            for (const fn of listeners["click"] ?? []) fn();
+          },
+          focus() {
+            this.focused = true;
+          },
+          select() {
+            this.selected = true;
+          },
+          setSelectionRange(start: number, end: number) {
+            this.selectionStart = start;
+            this.selectionEnd = end;
+          },
+          querySelectorAll: () => [],
+        };
+      }
+
+      async function runScenario(opts: {
+        writeText?: (t: string) => Promise<void>;
+        execCommandResult: boolean;
+      }) {
+        const elements: Record<string, ReturnType<typeof createMockElement>> = {};
+        const getEl = (id: string) => {
+          elements[id] ??= createMockElement(id);
+          return elements[id];
+        };
+        getEl("review-config").textContent = cfgMatch![1];
+        const continueLink = getEl("continue-google-link");
+        continueLink.setAttribute("href", JSON.parse(cfgMatch![1]).destinationUrl);
+
+        let windowOpenCalls = 0;
+        let lastTempTextarea: ReturnType<typeof createMockElement> | null = null;
+        let execCommandCalls = 0;
+
+        const sandbox: Record<string, unknown> = {
+          document: {
+            getElementById: (id: string) => getEl(id),
+            createElement: () => {
+              const el = createMockElement("temp-ta");
+              lastTempTextarea = el;
+              return el;
+            },
+            body: {
+              appendChild: () => {},
+              removeChild: () => {},
+            },
+            execCommand: () => {
+              execCommandCalls++;
+              return opts.execCommandResult;
+            },
+          },
+          window: {
+            open: () => {
+              windowOpenCalls++;
+              return null;
+            },
+            location: { href: "http://localhost:8787/r/test" },
+          },
+          navigator: opts.writeText
+            ? { clipboard: { writeText: opts.writeText } }
+            : {},
+          Promise,
+          JSON,
+        };
+
+        const runner = new Function("document", "window", "navigator", scriptMatch![1]);
+        runner(sandbox.document, sandbox.window, sandbox.navigator);
+
+        const draftOutput = getEl("draft-output");
+        draftOutput.value = "Great coffee and calm ambience at this cafe.";
+        getEl("copy-review-btn").click();
+        await new Promise((r) => setTimeout(r, 10));
+
+        return {
+          statusText: getEl("status-msg").textContent,
+          errorText: getEl("error-box").textContent,
+          errorHidden: getEl("error-box").classList.contains("hidden"),
+          continueDisabled: continueLink.disabled,
+          continueHidden: continueLink.classList.contains("hidden"),
+          continueHref: continueLink.getAttribute("href"),
+          windowOpenCalls,
+          execCommandCalls,
+          lastTempTextarea: lastTempTextarea as ReturnType<typeof createMockElement> | null,
+          draftSelectionEnd: draftOutput.selectionEnd,
+          draftFocused: draftOutput.focused,
+        };
+      }
+
+      // 1. Successful clipboard copy
+      const okRes = await runScenario({
+        writeText: async () => {},
+        execCommandResult: false,
+      });
+      expect(okRes.windowOpenCalls).toBe(0);
+      expect(okRes.statusText).toBe("Review copied! Now tap Continue to Google Reviews.");
+      expect(okRes.errorHidden).toBe(true);
+      expect(okRes.continueDisabled).toBe(false);
+      expect(okRes.continueHidden).toBe(false);
+      expect(okRes.continueHref).toContain("g.page");
+
+      // 2. NotAllowedError (e.g. mobile Chrome) with failed execCommand fallback -> manual copy guidance + selection
+      const deniedRes = await runScenario({
+        writeText: async () => {
+          const err = new Error("Document is not focused.");
+          err.name = "NotAllowedError";
+          throw err;
+        },
+        execCommandResult: false,
+      });
+      expect(deniedRes.windowOpenCalls).toBe(0);
+      expect(deniedRes.execCommandCalls).toBe(1);
+      expect(deniedRes.lastTempTextarea?.selectionEnd).toBe("Great coffee and calm ambience at this cafe.".length);
+      expect(deniedRes.draftFocused).toBe(true);
+      expect(deniedRes.draftSelectionEnd).toBe("Great coffee and calm ambience at this cafe.".length);
+      expect(deniedRes.errorText).toBe(
+        "Automatic copy was blocked. Please select and copy the text above manually, then tap Continue to Google Reviews.",
+      );
+      expect(deniedRes.continueDisabled).toBe(false);
+      expect(deniedRes.continueHidden).toBe(false);
+
+      // 3. Clipboard API unavailable -> fallback execCommand fails -> manual guidance, Continue still usable
+      const unavailRes = await runScenario({
+        writeText: undefined,
+        execCommandResult: false,
+      });
+      expect(unavailRes.windowOpenCalls).toBe(0);
+      expect(unavailRes.execCommandCalls).toBe(1);
+      expect(unavailRes.errorText).toContain("Automatic copy was blocked.");
+      expect(unavailRes.continueDisabled).toBe(false);
+      expect(unavailRes.continueHidden).toBe(false);
+
+      // 4. Synchronous throw from writeText does not crash and succeeds via execCommand fallback
+      const syncThrowRes = await runScenario({
+        writeText: () => {
+          throw new Error("Unexpected clipboard error");
+        },
+        execCommandResult: true,
+      });
+      expect(syncThrowRes.statusText).toBe("Review copied! Now tap Continue to Google Reviews.");
+      expect(syncThrowRes.errorHidden).toBe(true);
     });
 
     it("9. Phase 2.4.8: Retry lock remains active across 409 retry and releases once in outer finally()", async () => {
