@@ -20,6 +20,7 @@ import {
   matchesCardType,
   filterCards,
   sortCards,
+  getPaginationItems,
 } from './card-workflow.js'
 import { getPublicCardUrl } from './public-url.js'
 
@@ -1328,6 +1329,60 @@ describe('TapMe Phase 2B.1 — Card Workflow & Preprinted QR Frontend Test Suite
       })
       assert.strictEqual(editPayload.ai_review_enabled, false)
       assert.strictEqual(editPayload.business_category, 'cafe')
+    })
+  })
+
+  describe('10. Admin Cards Numbered Pagination', () => {
+    it('handles empty (0) and single-page (1) card lists cleanly', () => {
+      assert.deepStrictEqual(getPaginationItems(1, 0), [])
+      assert.deepStrictEqual(getPaginationItems(1, -2), [])
+      assert.deepStrictEqual(getPaginationItems(1, 1), [1])
+    })
+
+    it('renders all page numbers without ellipsis when totalPages <= 7', () => {
+      assert.deepStrictEqual(getPaginationItems(1, 2), [1, 2])
+      assert.deepStrictEqual(getPaginationItems(3, 5), [1, 2, 3, 4, 5])
+      assert.deepStrictEqual(getPaginationItems(7, 7), [1, 2, 3, 4, 5, 6, 7])
+    })
+
+    it('renders compact ellipsis items for large page counts (13 pages) at start, middle, and end', () => {
+      assert.deepStrictEqual(getPaginationItems(1, 13), [1, 2, 3, 4, '...', 13])
+      assert.deepStrictEqual(getPaginationItems(3, 13), [1, 2, 3, 4, '...', 13])
+      assert.deepStrictEqual(getPaginationItems(6, 13), [1, '...', 5, 6, 7, '...', 13])
+      assert.deepStrictEqual(getPaginationItems(11, 13), [1, '...', 10, 11, 12, 13])
+      assert.deepStrictEqual(getPaginationItems(13, 13), [1, '...', 10, 11, 12, 13])
+    })
+
+    it('clamps out-of-range page numbers safely without producing invalid pages', () => {
+      assert.deepStrictEqual(getPaginationItems(0, 13), [1, 2, 3, 4, '...', 13])
+      assert.deepStrictEqual(getPaginationItems(-5, 13), [1, 2, 3, 4, '...', 13])
+      assert.deepStrictEqual(getPaginationItems(99, 13), [1, '...', 10, 11, 12, 13])
+    })
+
+    it('preserves search, card type filter, and sorting across paged slices', () => {
+      const dataset = Array.from({ length: 25 }, (_, i) => ({
+        card_number: i + 1,
+        formatted_card_number: `#${String(i + 1).padStart(3, '0')}`,
+        business_name: i % 2 === 0 ? `Alpha Cafe ${i + 1}` : `Beta Salon ${i + 1}`,
+        location: 'Pune',
+        qr_type: i % 2 === 0 ? 'google_review' : 'all_in_one',
+        created_at: `2026-12-${String((i % 28) + 1).padStart(2, '0')}T10:00:00Z`,
+        links: [{ platform: i % 2 === 0 ? 'google_reviews' : 'instagram', destination_url: 'https://example.com' }],
+      }))
+
+      const filtered = filterCards(dataset, 'Alpha', 'google_review')
+      const sorted = sortCards(filtered, 'number_desc')
+      assert.strictEqual(sorted.length, 13)
+
+      const pageSize = 10
+      const totalPages = Math.ceil(sorted.length / pageSize)
+      assert.strictEqual(totalPages, 2)
+      assert.deepStrictEqual(getPaginationItems(2, totalPages), [1, 2])
+
+      const page2 = sorted.slice((2 - 1) * pageSize, 2 * pageSize)
+      assert.strictEqual(page2.length, 3)
+      assert.strictEqual(page2[0].card_number, 5)
+      assert.strictEqual(page2[2].card_number, 1)
     })
   })
 })

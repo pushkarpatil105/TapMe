@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useAuth } from '../../context'
 import { CardsTable } from './CardsTable'
 import { CreateCardModal } from './CreateCardModal'
@@ -6,23 +6,43 @@ import { CardDetailsModal } from './CardDetailsModal'
 import { EditCardModal } from './EditCardModal'
 import { ConfirmationModal } from './ConfirmationModal'
 import { ScanCardModal } from './ScanCardModal'
-import { filterCards, sortCards } from '../../utils/card-workflow'
+import {
+  createCardBatchController,
+  VISIBLE_PAGE_SIZE,
+} from '../../utils/card-batch-loader'
 
-const PAGE_SIZE = 10
+const PAGE_SIZE = VISIBLE_PAGE_SIZE
+
+const INITIAL_VIEW_STATE = {
+  rawCount: 0,
+  pagedCards: [],
+  totalFilteredCount: 0,
+  totalPages: 1,
+  currentPage: 1,
+  serverTotalCount: null,
+  loading: true,
+  batchLoading: false,
+  completeInventoryLoading: false,
+  error: null,
+  batchError: null,
+  statusFilter: '',
+  searchQuery: '',
+  typeFilter: '',
+  sortBy: 'created_desc',
+}
 
 export function CardsSection() {
   const { user, logout } = useAuth()
   const isMainAdmin = user?.role === 'main_admin'
 
-  const [cards, setCards] = useState([])
-  const [statusFilter, setStatusFilter] = useState('')
-  const [typeFilter, setTypeFilter] = useState('')
-  const [searchQuery, setSearchQuery] = useState('')
-  const [sortBy, setSortBy] = useState('created_desc')
-  const [currentPage, setCurrentPage] = useState(1)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState(null)
+  const [viewState, setViewState] = useState(INITIAL_VIEW_STATE)
   const [successBanner, setSuccessBanner] = useState(null)
+  const controllerRef = useRef(null)
+  const logoutRef = useRef(logout)
+
+  useEffect(() => {
+    logoutRef.current = logout
+  }, [logout])
 
   // Modal states
   const [isCreating, setIsCreating] = useState(false)
@@ -38,142 +58,78 @@ export function CardsSection() {
     loading: false,
   })
 
-  const fetchCards = useCallback(
-    async (currentFilter = statusFilter) => {
-      try {
-        setLoading(true)
-        setError(null)
-
-        const filterQuery = currentFilter
-          ? `&status=${encodeURIComponent(currentFilter)}`
-          : ''
-        // Fetch up to 100 cards from backend within worker safe limit for client-side search & sort
-        const response = await fetch(
-          `/api/cards?page=1&limit=100${filterQuery}`,
-          {
-            method: 'GET',
-            credentials: 'include',
-            headers: {
-              Accept: 'application/json',
-            },
-          }
-        )
-
-        if (response.status === 401) {
-          await logout()
-          return
-        }
-
-        const json = await response.json().catch(() => null)
-
-        if (response.ok && json?.success && json?.data) {
-          setCards(json.data.cards || [])
-        } else {
-          setError(json?.error || 'Failed to load cards.')
-        }
-      } catch (err) {
-        console.error('Error fetching cards:', err)
-        setError('Network error while loading cards. Please check your connection.')
-      } finally {
-        setLoading(false)
-      }
-    },
-    [logout, statusFilter]
-  )
-
   useEffect(() => {
     let isMounted = true
 
-    fetch('/api/cards?page=1&limit=100', {
-      method: 'GET',
-      credentials: 'include',
-      headers: {
-        Accept: 'application/json',
+    const controller = createCardBatchController({
+      onUnauthorized: () => logoutRef.current?.(),
+      onStateChange: (nextState) => {
+        if (isMounted) {
+          setViewState(nextState)
+        }
       },
     })
-      .then((res) => {
-        if (res.status === 401) {
-          logout()
-          return null
-        }
-        return res.ok ? res.json() : null
-      })
-      .then((json) => {
-        if (!isMounted || !json) return
-        if (json.success && json.data) {
-          setCards(json.data.cards || [])
-        } else {
-          setError(json?.error || 'Failed to load cards.')
-        }
-      })
-      .catch((err) => {
-        if (!isMounted) return
-        console.error('Error fetching cards:', err)
-        setError('Network error while loading cards. Please check your connection.')
-      })
-      .finally(() => {
-        if (isMounted) {
-          setLoading(false)
-        }
-      })
+
+    controllerRef.current = controller
+    controller.loadInitial('')
 
     return () => {
       isMounted = false
+      controllerRef.current = null
     }
-  }, [logout])
+  }, [])
 
   const handleStatusFilterChange = (newFilter) => {
-    setStatusFilter(newFilter)
-    setCurrentPage(1)
-    fetchCards(newFilter)
+    controllerRef.current?.setStatusFilter(newFilter)
   }
 
   const handleTypeFilterChange = (newType) => {
-    setTypeFilter(newType)
-    setCurrentPage(1)
+    controllerRef.current?.setTypeFilter(newType)
   }
 
   const handleSearchChange = (newQuery) => {
-    setSearchQuery(newQuery)
-    setCurrentPage(1)
+    controllerRef.current?.setSearchQuery(newQuery)
   }
 
   const handleSortChange = (newSort) => {
-    setSortBy(newSort)
-    setCurrentPage(1)
+    controllerRef.current?.setSortBy(newSort)
   }
 
   const handlePageChange = (newPage) => {
-    setCurrentPage(newPage)
+    controllerRef.current?.setPage(newPage)
   }
 
   const handleRefresh = () => {
-    fetchCards(statusFilter)
+    controllerRef.current?.refresh()
   }
 
-  // Reactive filtering and non-mutating sorting
-  const filteredCards = useMemo(() => {
-    return filterCards(cards, searchQuery, typeFilter)
-  }, [cards, searchQuery, typeFilter])
+  const handleRetryBatch = () => {
+    controllerRef.current?.retryFailed()
+  }
 
-  const sortedCards = useMemo(() => {
-    return sortCards(filteredCards, sortBy)
-  }, [filteredCards, sortBy])
-
-  const totalFilteredCount = sortedCards.length
-  const totalPages = Math.max(1, Math.ceil(totalFilteredCount / PAGE_SIZE))
-  const safePage = Math.min(currentPage, totalPages)
-
-  const pagedCards = useMemo(() => {
-    const start = (safePage - 1) * PAGE_SIZE
-    return sortedCards.slice(start, start + PAGE_SIZE)
-  }, [sortedCards, safePage])
+  const {
+    pagedCards,
+    totalFilteredCount,
+    rawCount,
+    currentPage: safePage,
+    totalPages,
+    serverTotalCount,
+    loading,
+    batchLoading,
+    completeInventoryLoading,
+    error,
+    batchError,
+    statusFilter,
+    typeFilter,
+    searchQuery,
+    sortBy,
+  } = viewState
 
   const handleCardCreated = (newCard) => {
     setSuccessBanner(
       `Card #${newCard.formatted_card_number || newCard.card_number} created for "${newCard.business_name}".`
     )
-    fetchCards(statusFilter)
+    controllerRef.current?.refresh()
   }
 
   const handleCardUpdated = (updatedCard) => {
@@ -182,7 +138,7 @@ export function CardsSection() {
     setSuccessBanner(
       `Card #${updatedCard.formatted_card_number || updatedCard.card_number} updated successfully.`
     )
-    fetchCards(statusFilter)
+    controllerRef.current?.refresh()
   }
 
   const handleOpenEdit = async (cardNumber) => {
@@ -270,7 +226,7 @@ export function CardsSection() {
         // If details modal was open for this card, close or update
         setViewingCardId(null)
         // Refresh cards
-        fetchCards(statusFilter)
+        controllerRef.current?.refresh()
       } else {
         alert(json?.error || `Failed to ${action} card.`)
         setLifecycleModal((prev) => ({ ...prev, loading: false }))
@@ -354,12 +310,17 @@ export function CardsSection() {
       <CardsTable
         cards={pagedCards}
         totalCount={totalFilteredCount}
-        rawCount={cards.length}
+        rawCount={rawCount}
+        serverTotalCount={serverTotalCount}
         currentPage={safePage}
         totalPages={totalPages}
         pageSize={PAGE_SIZE}
         loading={loading}
+        batchLoading={batchLoading}
+        completeInventoryLoading={completeInventoryLoading}
         error={error}
+        batchError={batchError}
+        onRetryBatch={handleRetryBatch}
         statusFilter={statusFilter}
         onStatusFilterChange={handleStatusFilterChange}
         typeFilter={typeFilter}

@@ -1,15 +1,20 @@
 import { useState } from 'react'
 import { getPublicCardUrl, copyPublicCardUrl } from '../../utils/public-url'
-import { CARD_TYPE_FILTER_OPTIONS, getCardTypeBadge } from '../../utils/card-workflow'
+import { CARD_TYPE_FILTER_OPTIONS, getCardTypeBadge, getPaginationItems } from '../../utils/card-workflow'
 
 export function CardsTable({
   cards,
   totalCount,
   rawCount,
+  serverTotalCount = null,
   currentPage,
   totalPages,
   loading,
+  batchLoading = false,
+  completeInventoryLoading = false,
   error,
+  batchError = null,
+  onRetryBatch,
   statusFilter,
   onStatusFilterChange,
   typeFilter,
@@ -263,7 +268,7 @@ export function CardsTable({
       </div>
 
       {/* Error State */}
-      {error && (
+      {(error || batchError) && (
         <div className="table-error-banner" role="alert">
           <svg className="alert-icon" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
             <path
@@ -272,11 +277,11 @@ export function CardsTable({
               clipRule="evenodd"
             />
           </svg>
-          <span>{error}</span>
+          <span>{error || batchError}</span>
           <button
             type="button"
             className="link-button ml-auto"
-            onClick={onRefresh}
+            onClick={batchError && !error && onRetryBatch ? onRetryBatch : onRefresh}
           >
             Try Again
           </button>
@@ -284,15 +289,19 @@ export function CardsTable({
       )}
 
       {/* Loading Skeleton / Spinner */}
-      {loading && cards.length === 0 && (
+      {((loading && cards.length === 0) || completeInventoryLoading) && (
         <div className="table-loading-container" role="status">
           <span className="spinner-icon" />
-          <span className="table-loading-text">Loading managed cards...</span>
+          <span className="table-loading-text">
+            {completeInventoryLoading
+              ? 'Loading complete card inventory...'
+              : 'Loading managed cards...'}
+          </span>
         </div>
       )}
 
       {/* Empty States */}
-      {!loading && cards.length === 0 && (
+      {!loading && !completeInventoryLoading && cards.length === 0 && (
         <div className="table-empty-container">
           {hasSearch || hasTypeFilter ? (
             <div className="empty-state-box">
@@ -366,7 +375,7 @@ export function CardsTable({
       )}
 
       {/* Desktop Table Layout (>= 768px) */}
-      {!loading && cards.length > 0 && (
+      {!loading && !completeInventoryLoading && cards.length > 0 && (
         <div className="table-responsive-wrapper cards-desktop-view">
           <table className="cards-table">
             <thead>
@@ -578,7 +587,7 @@ export function CardsTable({
       )}
 
       {/* Mobile Stacked Record Cards Layout (< 768px) */}
-      {!loading && cards.length > 0 && (
+      {!loading && !completeInventoryLoading && cards.length > 0 && (
         <div className="cards-mobile-list" role="list" aria-label="Card inventory mobile records">
           {cards.map((card) => {
             const isArchived = card.status === 'archived'
@@ -750,13 +759,20 @@ export function CardsTable({
       )}
 
       {/* Pagination Footer */}
-      {!loading && totalPages > 1 && (
+      {!loading && !completeInventoryLoading && totalPages > 1 && (
         <div className="table-pagination">
           <div className="pagination-info">
             Showing page <strong>{currentPage}</strong> of <strong>{totalPages}</strong>{' '}
-            ({totalCount} {totalCount === 1 ? 'record' : 'records'})
+            {serverTotalCount !== null &&
+            serverTotalCount > rawCount &&
+            !hasSearch &&
+            !hasTypeFilter &&
+            sortBy === 'created_desc'
+              ? `(${totalCount} of ${serverTotalCount} records loaded)`
+              : `(${totalCount} ${totalCount === 1 ? 'record' : 'records'})`}
+            {batchLoading && ' · Loading more...'}
           </div>
-          <div className="pagination-controls">
+          <nav className="pagination-controls" aria-label="Cards pagination">
             <button
               type="button"
               className="action-btn action-btn-secondary btn-sm"
@@ -766,6 +782,27 @@ export function CardsTable({
             >
               Previous
             </button>
+            <div className="pagination-pages">
+              {getPaginationItems(currentPage, totalPages).map((item, idx) =>
+                item === '...' ? (
+                  <span key={`ellipsis-${idx}`} className="pagination-ellipsis" aria-hidden="true">
+                    ...
+                  </span>
+                ) : (
+                  <button
+                    key={item}
+                    type="button"
+                    className={`pagination-page-btn ${item === currentPage ? 'active' : ''}`}
+                    onClick={() => onPageChange(item)}
+                    disabled={loading}
+                    aria-label={`Page ${item}`}
+                    aria-current={item === currentPage ? 'page' : undefined}
+                  >
+                    {item}
+                  </button>
+                )
+              )}
+            </div>
             <button
               type="button"
               className="action-btn action-btn-secondary btn-sm"
@@ -775,7 +812,7 @@ export function CardsTable({
             >
               Next
             </button>
-          </div>
+          </nav>
         </div>
       )}
     </div>

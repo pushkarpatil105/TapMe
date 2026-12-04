@@ -752,3 +752,59 @@ export function sortCards(cards, sortBy = 'created_desc') {
   }
 }
 
+/**
+ * Computes numbered pagination items (page numbers and '...' ellipsis markers)
+ * for a given current page and total page count.
+ *
+ * @param {number} currentPage
+ * @param {number} totalPages
+ * @returns {Array<number | '...'>}
+ */
+export function getPaginationItems(currentPage, totalPages) {
+  const safeTotal = Number.isFinite(totalPages) ? Math.floor(totalPages) : 0
+  if (safeTotal < 1) return []
+  if (safeTotal === 1) return [1]
+
+  const safeCurrent = Math.min(
+    safeTotal,
+    Math.max(1, Number.isFinite(currentPage) ? Math.floor(currentPage) : 1)
+  )
+
+  if (safeTotal <= 7) {
+    return Array.from({ length: safeTotal }, (_, i) => i + 1)
+  }
+
+  if (safeCurrent <= 3) {
+    return [1, 2, 3, 4, '...', safeTotal]
+  }
+
+  if (safeCurrent >= safeTotal - 2) {
+    return [1, '...', safeTotal - 3, safeTotal - 2, safeTotal - 1, safeTotal]
+  }
+
+  const items = [1]
+  if (safeCurrent - 1 > 2) {
+    items.push('...')
+  } else {
+    items.push(2)
+  }
+
+  for (let p = Math.max(2, safeCurrent - 1); p <= Math.min(safeTotal - 1, safeCurrent + 1); p++) {
+    if (!items.includes(p)) {
+      items.push(p)
+    }
+  }
+
+  if (safeCurrent + 1 < safeTotal - 1) {
+    items.push('...')
+  } else if (!items.includes(safeTotal - 1)) {
+    items.push(safeTotal - 1)
+  }
+
+  if (!items.includes(safeTotal)) {
+    items.push(safeTotal)
+  }
+
+  return items
+}
+
